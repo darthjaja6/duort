@@ -1202,6 +1202,8 @@ def main() -> None:
     parser.add_argument("--duration-sec", type=float, default=4.0)
     parser.add_argument("--deadline-ms", type=float, default=25.0)
     parser.add_argument("--num-cameras", type=int, default=0, help="Override camera count (0 = checkpoint default)")
+    parser.add_argument("--embodiment-tag", type=str, default=None, help="Optional GR00T embodiment tag")
+    parser.add_argument("--embodiment-id", type=int, default=None, help="Optional explicit embodiment projector ID")
     parser.add_argument(
         "--out",
         type=str,
@@ -1212,6 +1214,10 @@ def main() -> None:
     mkw: Dict[str, Any] = {}
     if args.num_cameras > 0:
         mkw["num_cameras"] = args.num_cameras
+    if args.embodiment_tag is not None:
+        mkw["embodiment_tag"] = args.embodiment_tag
+    if args.embodiment_id is not None:
+        mkw["embodiment_id"] = args.embodiment_id
 
     if args.mode == "colocated":
         summary = run_full_topology_suite(

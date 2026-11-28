@@ -62,11 +62,13 @@ Against static `B = 8` batched synchronous inference (`Synchronous K = 5, N = 8`
 Each stream drives `2 Hz` Slow camera updates, `20 Hz` Fast chunk requests (`FP8` Fast heads on `SM89+`), and `500 Hz` action polling against a `BF16` multi-stream PyTorch `SDPA` + per-stream lock baseline ([`baselines.py`](./baselines.py)).
 
 - **Max Streams at SLO**: Highest stream count meeting `Chunk P99 <= deadline`, `0` underruns, and `Slow staleness P99 <= 950 ms` (the PyTorch baseline misses the latency/underrun SLO at `1` stream).
-- **FP8 Accuracy**: `FP8` Fast heads retain `>0.999` cosine similarity against `BF16` on `GR00T-N1.5` and `pi05`, and `>0.993` on `SmolVLA`.
+- **FP8 Accuracy**: `FP8` Fast heads retain `>0.999` cosine similarity against `BF16` on `GR00T-N1.7`, `GR00T-N1.5`, and `pi05`, and `>0.993` on `SmolVLA`.
 - **Placement**: `Colocated` runs Slow and Fast on each GPU; `1S : 1F` and `1S : 3F` dedicate 1 GPU to Slow VLM and 1 or 3 GPUs to Fast action heads (`Chunk P99` and `VRAM` measured at `Max Streams at SLO`).
 
 | Model (Deadline) | Hardware & Placement | Max Streams at SLO | Chunk `P99` (DuoRT vs. PyTorch) | Zero-Underrun Capacity | Peak GPU / Total VRAM |
 | :--- | :--- | :---: | :---: | :---: | :---: |
+| `nvidia/GR00T-N1.7-3B` (25 ms) | `1x RTX 5090` (`Colocated`) | **8** | **24.06 ms** vs. 224.5 ms (9.3x) | 16 streams (**29.2 ms** vs. 245.7 ms `P99`) | 4.83 / 4.83 GB |
+| `nvidia/GR00T-N1.7-3B` (35 ms) | `1x RTX 4090` (`Colocated`) | **8** | **33.86 ms** vs. 76.8 ms (2.3x) | 8 streams | 4.81 / 4.81 GB |
 | `nvidia/GR00T-N1.5-3B` (25 ms) | `4x H100 SXM` (`1S : 3F`) | **12** | **9.56 ms** vs. 393.8 ms (41.2x) | 48 streams (**13.3 ms** vs. 447.9 ms `P99`) | 2.67 / 6.95 GB |
 | `nvidia/GR00T-N1.5-3B` (25 ms) | `2x H100 SXM` (`1S : 1F`) | **8** | **10.38 ms** vs. 125.6 ms (12.1x) | 32 streams | 3.23 / 4.73 GB |
 | `nvidia/GR00T-N1.5-3B` (25 ms) | `1x H100 SXM` (`Colocated`) | **8** | **22.12 ms** vs. 150.6 ms (6.8x) | 32 streams | 3.98 / 3.98 GB |
@@ -112,6 +114,7 @@ python -m benchmarks.eval_libero_dynamic --dyn-repo /path/to/LIBERO-Dynamic \
 
 # Multi-model & multi-GPU streaming latency/goodput suites
 python -m benchmarks.run_suite --model lerobot/smolvla_base --mode colocated --deadline-ms 25 --streams 1,4,8,12,16
+python -m benchmarks.run_suite --model nvidia/GR00T-N1.7-3B --embodiment-tag REAL_G1 --mode colocated --deadline-ms 25 --streams 1,2,4,8,12,16
 python -m benchmarks.run_suite --model nvidia/GR00T-N1.5-3B --mode custom --slow-devices 0 --fast-devices 1,2,3 --deadline-ms 25 --streams 4,12,24,32,42,48
 python -m benchmarks.run_suite --model lerobot/pi05_base --mode four_gpu_matrix --deadline-ms 30 --streams 4,8,12,16,24,32
 ```

@@ -32,9 +32,37 @@ def _hf_headers() -> Dict[str, str]:
     return headers
 
 
+def is_gr00t_n17_config(d: Dict[str, Any]) -> bool:
+    mt = str(d.get("model_type", "")).lower()
+    if "n1d7" in mt or "n1_7" in mt or "n1.7" in mt:
+        return True
+    archs = d.get("architectures")
+    if isinstance(archs, list) and any("n1d7" in str(a).lower() or "n1_7" in str(a).lower() for a in archs):
+        return True
+    mname = str(d.get("model_name", ""))
+    return "Cosmos-Reason2" in mname or "Qwen3-VL" in mname
+
+
+def resolve_gr00t_processor_dir(ckpt_dir: Path) -> Path:
+    if (ckpt_dir / "processor_config.json").is_file() or (ckpt_dir / "statistics.json").is_file():
+        return ckpt_dir
+    proc_sub = ckpt_dir / "processor"
+    if proc_sub.is_dir():
+        return proc_sub
+    return ckpt_dir
+
+
 def _is_complete_safetensors_dir(path: Path) -> bool:
-    if not (path / "config.json").is_file():
+    cfg_p = path / "config.json"
+    if not cfg_p.is_file():
         return False
+    try:
+        cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    if not isinstance(cfg, dict):
+        return False
+
     idx_path = path / "model.safetensors.index.json"
     if idx_path.is_file():
         try:
@@ -46,6 +74,11 @@ def _is_complete_safetensors_dir(path: Path) -> bool:
             return False
     elif not (path / "model.safetensors").is_file():
         return False
+
+    if is_gr00t_n17_config(cfg):
+        proc_dir = resolve_gr00t_processor_dir(path)
+        if not all((proc_dir / f).is_file() for f in ("processor_config.json", "statistics.json")):
+            return False
 
     for proc_name in ("policy_preprocessor.json", "policy_postprocessor.json"):
         proc_p = path / proc_name
@@ -123,6 +156,26 @@ def _list_hf_tree(
     return tuple(files), tuple(dirs)
 
 
+_HF_TRAINING_IGNORE_PATTERNS = (
+    "*global_step*",
+    "*optim_states*",
+    "*rng_state_*.pth",
+    "*scheduler.pt",
+    "*training_args.bin",
+    "*zero_to_fp32.py",
+)
+
+
+def _is_training_artifact(rel_path: str) -> bool:
+    name = rel_path.rsplit("/", 1)[-1]
+    return (
+        "/global_step" in f"/{rel_path}"
+        or "optim_states" in name
+        or (name.startswith("rng_state_") and name.endswith(".pth"))
+        or name in ("scheduler.pt", "training_args.bin", "zero_to_fp32.py")
+    )
+
+
 def _download_hf_prefix(repo_id: str, prefix: str = "", *, revision: str = "main") -> Path:
     from .orbax import is_orbax_checkpoint_dir
 
@@ -140,10 +193,17 @@ def _download_hf_prefix(repo_id: str, prefix: str = "", *, revision: str = "main
         from huggingface_hub.errors import LocalEntryNotFoundError
 
         patterns = [f"{clean_prefix}/**", f"{clean_prefix}/*"] if clean_prefix else None
+        ignore = list(_HF_TRAINING_IGNORE_PATTERNS)
         snap_local: Optional[Path] = None
         try:
             snap_local = Path(
-                snapshot_download(repo_id=repo_id, revision=revision, allow_patterns=patterns, local_files_only=True)
+                snapshot_download(
+                    repo_id=repo_id,
+                    revision=revision,
+                    allow_patterns=patterns,
+                    ignore_patterns=ignore,
+                    local_files_only=True,
+                )
             )
         except (LocalEntryNotFoundError, FileNotFoundError):
             snap_local = None
@@ -153,10 +213,18 @@ def _download_hf_prefix(repo_id: str, prefix: str = "", *, revision: str = "main
             if _is_complete_safetensors_dir(cand_sub) or is_orbax_checkpoint_dir(cand_sub):
                 return cand_sub
 
-        snap_root = Path(snapshot_download(repo_id=repo_id, revision=revision, allow_patterns=patterns))
+        snap_root = Path(
+            snapshot_download(
+                repo_id=repo_id,
+                revision=revision,
+                allow_patterns=patterns,
+                ignore_patterns=ignore,
+            )
+        )
         return snap_root / clean_prefix if clean_prefix else snap_root
 
     matched, _ = _list_hf_tree(repo_id, prefix=clean_prefix, revision=revision, recursive=True)
+    matched = tuple(f for f in matched if not _is_training_artifact(f))
     if not matched:
         raise FileNotFoundError(f"No files found under '{clean_prefix}' in Hugging Face repo '{repo_id}'")
     for rel_file in matched:
@@ -209,10 +277,18 @@ def resolve_checkpoint(model_id_or_path: Union[str, Path]) -> Tuple[Dict[str, An
         from huggingface_hub import snapshot_download
         from huggingface_hub.errors import LocalEntryNotFoundError
 
-        root_patterns = ["*.json", "*.safetensors", "*.txt", "*.model"]
+        root_patterns = ["*.json", "*.safetensors", "*.txt", "*.model", "processor/*.json"]
+        ignore = list(_HF_TRAINING_IGNORE_PATTERNS)
         snap_local: Optional[Path] = None
         try:
-            snap_local = Path(snapshot_download(repo_id=repo_id, allow_patterns=root_patterns, local_files_only=True))
+            snap_local = Path(
+                snapshot_download(
+                    repo_id=repo_id,
+                    allow_patterns=root_patterns,
+                    ignore_patterns=ignore,
+                    local_files_only=True,
+                )
+            )
         except (LocalEntryNotFoundError, FileNotFoundError):
             snap_local = None
 
@@ -223,9 +299,11 @@ def resolve_checkpoint(model_id_or_path: Union[str, Path]) -> Tuple[Dict[str, An
                 conv_dir = convert_orbax_pi05_checkpoint(snap_local, _cache_root())
                 return json.loads((conv_dir / "config.json").read_text(encoding="utf-8")), conv_dir
 
-        snap_dir = Path(snapshot_download(repo_id=repo_id, allow_patterns=root_patterns))
+        snap_dir = Path(snapshot_download(repo_id=repo_id, allow_patterns=root_patterns, ignore_patterns=ignore))
         if _is_complete_safetensors_dir(snap_dir):
             return json.loads((snap_dir / "config.json").read_text(encoding="utf-8")), snap_dir
+        if (snap_dir / "config.json").is_file():
+            raise FileNotFoundError(f"Incomplete safetensors checkpoint metadata in snapshot: {snap_dir}")
         orbax_dir = _download_hf_prefix(repo_id)
         if is_orbax_checkpoint_dir(orbax_dir):
             conv_dir = convert_orbax_pi05_checkpoint(orbax_dir, _cache_root())
@@ -238,6 +316,11 @@ def resolve_checkpoint(model_id_or_path: Union[str, Path]) -> Tuple[Dict[str, An
         for rel_file in root_files:
             if "/" not in rel_file and rel_file.endswith(allowed_exts):
                 download_hf_file(repo_id, rel_file)
+        if "processor" in root_dirs:
+            proc_files, _ = _list_hf_tree(repo_id, prefix="processor", recursive=False)
+            for rel_file in proc_files:
+                if rel_file.endswith(".json"):
+                    download_hf_file(repo_id, rel_file)
         local_cached.mkdir(parents=True, exist_ok=True)
         (local_cached / ".duort_complete").touch()
         return json.loads((local_cached / "config.json").read_text(encoding="utf-8")), local_cached

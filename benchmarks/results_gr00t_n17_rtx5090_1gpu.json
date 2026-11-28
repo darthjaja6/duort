@@ -1,0 +1,236 @@
+{
+  "model": "nvidia/GR00T-N1.7-3B",
+  "model_params_billions": 2.833,
+  "gpu": "NVIDIA GeForce RTX 5090",
+  "num_gpus_used": 1,
+  "topology": "1-GPU Colocated Micro-Sliced",
+  "slow_devices": [
+    [
+      0
+    ]
+  ],
+  "fast_devices": [
+    0
+  ],
+  "deadline_ms": 25.0,
+  "stage0_parity": {
+    "bf16_splice_cos_sim": 0.999995,
+    "fp8_chunk_cos_sim": 0.999877,
+    "underruns": 0,
+    "ref_step0_norm": 13.3607,
+    "calibration": {
+      "mode": "colocated",
+      "slow_devices": [
+        [
+          0
+        ]
+      ],
+      "fast_devices": [
+        0
+      ],
+      "p2p_direct": false,
+      "num_slow_slices": 30,
+      "max_slow_slice_ms": 0.6403200030326843,
+      "slow_bucket_total_ms": {
+        "1": 9.32,
+        "2": 13.06
+      },
+      "slow_stage_bucket_ms": [
+        {
+          "1": 9.32,
+          "2": 13.06
+        }
+      ],
+      "mean_slow_slice_ms": 0.43534400363763176,
+      "fast_bucket_ms": {
+        "1": 14.010527610778809,
+        "2": 15.010016441345215
+      },
+      "tsc_pool_pages": 66
+    }
+  },
+  "workload1_traffic": {
+    "duort_slo_goodput": 8,
+    "duort_goodput_per_gpu": 8.0,
+    "baseline_slo_goodput": 0,
+    "baseline_goodput_per_gpu": 0.0,
+    "duort_sweep": [
+      {
+        "streams": 1,
+        "fast_ttac_p50_ms": 12.07,
+        "fast_ttac_p99_ms": 20.5,
+        "fast_aoi_p99_ms": 64.4,
+        "slow_aoi_p50_ms": 313.62,
+        "slow_aoi_p99_ms": 688.34,
+        "fast_preemptions": 0,
+        "peak_vram_gb": 4.82,
+        "cluster_vram_gb": 4.82,
+        "hard_underruns": 0,
+        "commit_underruns": 0,
+        "slo_met": true
+      },
+      {
+        "streams": 2,
+        "fast_ttac_p50_ms": 12.13,
+        "fast_ttac_p99_ms": 23.65,
+        "fast_aoi_p99_ms": 65.98,
+        "slow_aoi_p50_ms": 290.52,
+        "slow_aoi_p99_ms": 553.04,
+        "fast_preemptions": 4,
+        "peak_vram_gb": 4.82,
+        "cluster_vram_gb": 4.82,
+        "hard_underruns": 0,
+        "commit_underruns": 0,
+        "slo_met": true
+      },
+      {
+        "streams": 4,
+        "fast_ttac_p50_ms": 12.94,
+        "fast_ttac_p99_ms": 23.76,
+        "fast_aoi_p99_ms": 70.95,
+        "slow_aoi_p50_ms": 319.87,
+        "slow_aoi_p99_ms": 779.12,
+        "fast_preemptions": 19,
+        "peak_vram_gb": 4.83,
+        "cluster_vram_gb": 4.83,
+        "hard_underruns": 0,
+        "commit_underruns": 0,
+        "slo_met": true
+      },
+      {
+        "streams": 8,
+        "fast_ttac_p50_ms": 17.55,
+        "fast_ttac_p99_ms": 24.06,
+        "fast_aoi_p99_ms": 72.39,
+        "slow_aoi_p50_ms": 322.95,
+        "slow_aoi_p99_ms": 705.44,
+        "fast_preemptions": 72,
+        "peak_vram_gb": 4.83,
+        "cluster_vram_gb": 4.83,
+        "hard_underruns": 0,
+        "commit_underruns": 0,
+        "slo_met": true
+      },
+      {
+        "streams": 12,
+        "fast_ttac_p50_ms": 20.35,
+        "fast_ttac_p99_ms": 25.76,
+        "fast_aoi_p99_ms": 74.57,
+        "slow_aoi_p50_ms": 450.69,
+        "slow_aoi_p99_ms": 1140.8,
+        "fast_preemptions": 243,
+        "peak_vram_gb": 4.83,
+        "cluster_vram_gb": 4.83,
+        "hard_underruns": 0,
+        "commit_underruns": 0,
+        "slo_met": false
+      },
+      {
+        "streams": 16,
+        "fast_ttac_p50_ms": 21.12,
+        "fast_ttac_p99_ms": 29.16,
+        "fast_aoi_p99_ms": 75.56,
+        "slow_aoi_p50_ms": 1121.61,
+        "slow_aoi_p99_ms": 2262.74,
+        "fast_preemptions": 269,
+        "peak_vram_gb": 4.83,
+        "cluster_vram_gb": 4.83,
+        "hard_underruns": 0,
+        "commit_underruns": 0,
+        "slo_met": false
+      }
+    ],
+    "baseline_sweep": [
+      {
+        "streams": 1,
+        "fast_ttac_p50_ms": 113.26,
+        "fast_ttac_p99_ms": 206.37,
+        "fast_aoi_p99_ms": 292.71,
+        "slow_aoi_p50_ms": 490.81,
+        "slow_aoi_p99_ms": 892.15,
+        "lock_wait_p99_ms": 0.02,
+        "hard_underruns": 1613,
+        "commit_underruns": 35,
+        "slo_met": false
+      },
+      {
+        "streams": 2,
+        "fast_ttac_p50_ms": 163.38,
+        "fast_ttac_p99_ms": 219.62,
+        "fast_aoi_p99_ms": 357.74,
+        "slow_aoi_p50_ms": 543.54,
+        "slow_aoi_p99_ms": 858.01,
+        "lock_wait_p99_ms": 0.01,
+        "hard_underruns": 3088,
+        "commit_underruns": 57,
+        "slo_met": false
+      },
+      {
+        "streams": 4,
+        "fast_ttac_p50_ms": 174.58,
+        "fast_ttac_p99_ms": 223.26,
+        "fast_aoi_p99_ms": 372.83,
+        "slow_aoi_p50_ms": 619.13,
+        "slow_aoi_p99_ms": 1134.54,
+        "lock_wait_p99_ms": 0.01,
+        "hard_underruns": 5878,
+        "commit_underruns": 109,
+        "slo_met": false
+      },
+      {
+        "streams": 8,
+        "fast_ttac_p50_ms": 178.88,
+        "fast_ttac_p99_ms": 224.46,
+        "fast_aoi_p99_ms": 381.35,
+        "slow_aoi_p50_ms": 674.63,
+        "slow_aoi_p99_ms": 1085.9,
+        "lock_wait_p99_ms": 0.01,
+        "hard_underruns": 12079,
+        "commit_underruns": 201,
+        "slo_met": false
+      },
+      {
+        "streams": 12,
+        "fast_ttac_p50_ms": 175.12,
+        "fast_ttac_p99_ms": 211.55,
+        "fast_aoi_p99_ms": 360.3,
+        "slow_aoi_p50_ms": 677.86,
+        "slow_aoi_p99_ms": 1239.47,
+        "lock_wait_p99_ms": 0.02,
+        "hard_underruns": 17863,
+        "commit_underruns": 312,
+        "slo_met": false
+      },
+      {
+        "streams": 16,
+        "fast_ttac_p50_ms": 203.4,
+        "fast_ttac_p99_ms": 245.74,
+        "fast_aoi_p99_ms": 416.9,
+        "slow_aoi_p50_ms": 998.1,
+        "slow_aoi_p99_ms": 1594.95,
+        "lock_wait_p99_ms": 0.03,
+        "hard_underruns": 20715,
+        "commit_underruns": 353,
+        "slo_met": false
+      }
+    ]
+  },
+  "workload2_step_reaction": {
+    "streams": 8,
+    "engine_reaction_ms": 0.04,
+    "baseline_reaction_ms": 1500.0
+  },
+  "workload3_closed_loop": {
+    "streams": 8,
+    "engine_tracking_rmse": 0.9241,
+    "engine_success_rate_pct": 0.0,
+    "engine_p99_step_jump": 3.5537,
+    "engine_max_step_jump": 3.9731,
+    "engine_underruns": 0,
+    "baseline_tracking_rmse": 0.9067,
+    "baseline_success_rate_pct": 0.0,
+    "baseline_p99_step_jump": 0.0928,
+    "baseline_max_step_jump": 3.5938,
+    "baseline_underruns": 13708
+  }
+}

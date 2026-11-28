@@ -96,7 +96,8 @@ print(actions.shape)                  # torch.Size([1, 6])
 | Model | System 2 (`SlowBackbone`) | System 1 (`FastHead`) |
 | :--- | :--- | :--- |
 | `lerobot/pi05_base` (+ fine-tuned variants) | PaliGemma-2B | Gemma Action Expert (10-step Flow) |
-| `nvidia/GR00T-N1.5-3B` | Eagle2-VLM (SigLIP + Qwen3-1.7B) | Cross-Attention DiT (4-step Flow) |
+| `nvidia/GR00T-N1.7-3B` (+ fine-tuned variants) | Cosmos-Reason2-2B (Qwen3-VL) | AlternateVL-DiT (32-layer, 4-step Flow) |
+| `nvidia/GR00T-N1.5-3B` | Eagle2-VLM (SigLIP + Qwen3-1.7B) | Cross-Attention DiT (16-layer, 4-step Flow) |
 | `lerobot/smolvla_base` (+ fine-tuned variants) | SmolVLM2 (SigLIP + Llama-16L) | SmolLM2 Action Expert (10-step Flow) |
 
 To serve a custom System 1 + System 2 policy, subclass `SlowBackbone` and `FastHead` connected by a `TemporalChannel` (`mode="hidden"` or `mode="kv"`), register a Hugging Face loader via `@ModelRegistry.register`, or wire custom stages with `@engine.stage`—see [examples/custom_model.py](./examples/custom_model.py).

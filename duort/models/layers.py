@@ -263,6 +263,24 @@ class AdaRMSNorm(nn.Module):
         return out.to(dtype=x.dtype), gate
 
 
+def apply_rope_cos_sin(
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> torch.Tensor:
+    """Applies half-split RoPE to [B, S, H, D] using precomputed float32 cos/sin [1|B, S, D] or [S, D]."""
+    d_half = x.size(-1) // 2
+    if cos.ndim == 2:
+        c = cos.float().view(1, cos.size(0), 1, -1)
+        s = sin.float().view(1, sin.size(0), 1, -1)
+    else:
+        c = cos.float().unsqueeze(2)
+        s = sin.float().unsqueeze(2)
+    x_f = x.float()
+    rot = torch.cat([-x_f[..., d_half:], x_f[..., :d_half]], dim=-1)
+    return (x_f * c + rot * s).to(dtype=x.dtype)
+
+
 def apply_rope_1d(
     x: torch.Tensor,
     positions: torch.Tensor,
@@ -277,13 +295,8 @@ def apply_rope_1d(
         angles = positions.float().unsqueeze(0).unsqueeze(-1) * inv_freq.view(1, 1, -1)
     else:
         angles = positions.float().unsqueeze(-1) * inv_freq.view(1, 1, -1)
-    cos = torch.cos(angles).unsqueeze(2)
-    sin = torch.sin(angles).unsqueeze(2)
-    x_f = x.float()
-    x1 = x_f[..., :d_half]
-    x2 = x_f[..., d_half:]
-    out = torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1)
-    return out.to(dtype=x.dtype)
+    angles_full = torch.cat([angles, angles], dim=-1)
+    return apply_rope_cos_sin(x, torch.cos(angles_full), torch.sin(angles_full))
 
 
 def sinusoidal_time_embedding(
@@ -468,6 +481,264 @@ class SigLIPVisionTower(nn.Module):
             x = blk(x)
         x = self.post_layernorm(x)
         return x.view(B, Cams, self.num_patches, self.hidden_size)
+
+
+class Qwen3VLVisionPatchMerger(nn.Module):
+    """Spatial 2x2 patch merger (and DeepStack intermediate merger) for Qwen3-VL vision encoders."""
+
+    def __init__(
+        self,
+        hidden_size: int = 1024,
+        out_hidden_size: int = 2048,
+        spatial_merge_size: int = 2,
+        *,
+        use_postshuffle_norm: bool = False,
+        eps: float = 1e-6,
+        device: Optional[Union[str, torch.device]] = None,
+    ) -> None:
+        super().__init__()
+        self.merged_dim = hidden_size * (spatial_merge_size ** 2)
+        self.out_hidden_size = out_hidden_size
+        self.use_postshuffle_norm = use_postshuffle_norm
+        norm_dim = self.merged_dim if use_postshuffle_norm else hidden_size
+        self.norm = nn.LayerNorm(norm_dim, eps=eps, device=device, dtype=torch.bfloat16)
+        self.linear_fc1 = mark_sliceable(
+            nn.Linear(self.merged_dim, self.merged_dim, bias=True, device=device, dtype=torch.bfloat16)
+        )
+        self.linear_fc2 = mark_sliceable(
+            nn.Linear(self.merged_dim, out_hidden_size, bias=True, device=device, dtype=torch.bfloat16)
+        )
+        self.requires_grad_(False)
+
+    def load_weights(self, loader: SafetensorLoader, prefix: str, device: Union[str, torch.device]) -> None:
+        with torch.no_grad():
+            self.norm.weight.copy_(loader.tensor(f"{prefix}.norm.weight", device=device))
+            self.norm.bias.copy_(loader.tensor(f"{prefix}.norm.bias", device=device))
+            loader.load_linear(self.linear_fc1, f"{prefix}.linear_fc1", device=device)
+            loader.load_linear(self.linear_fc2, f"{prefix}.linear_fc2", device=device)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        n_imgs = x.size(0)
+        h = self.norm(x.reshape(-1, self.merged_dim)) if self.use_postshuffle_norm else self.norm(x).reshape(-1, self.merged_dim)
+        return self.linear_fc2(F.gelu(self.linear_fc1(h))).view(n_imgs, -1, self.out_hidden_size)
+
+
+class Qwen3VLVisionBlock(nn.Module):
+    """Bidirectional Qwen3-VL ViT block with 2D axial RoPE and micro-sliceable boundary."""
+
+    def __init__(
+        self,
+        hidden_size: int = 1024,
+        num_heads: int = 16,
+        intermediate_size: int = 4096,
+        eps: float = 1e-6,
+        device: Optional[Union[str, torch.device]] = None,
+    ) -> None:
+        super().__init__()
+        self.hidden_size = hidden_size
+        self.num_heads = num_heads
+        self.head_dim = hidden_size // num_heads
+        self.norm1 = nn.LayerNorm(hidden_size, eps=eps, device=device, dtype=torch.bfloat16)
+        self.qkv = mark_sliceable(
+            nn.Linear(hidden_size, hidden_size * 3, bias=True, device=device, dtype=torch.bfloat16)
+        )
+        self.proj = mark_sliceable(
+            nn.Linear(hidden_size, hidden_size, bias=True, device=device, dtype=torch.bfloat16)
+        )
+        self.norm2 = nn.LayerNorm(hidden_size, eps=eps, device=device, dtype=torch.bfloat16)
+        self.linear_fc1 = mark_sliceable(
+            nn.Linear(hidden_size, intermediate_size, bias=True, device=device, dtype=torch.bfloat16)
+        )
+        self.linear_fc2 = mark_sliceable(
+            nn.Linear(intermediate_size, hidden_size, bias=True, device=device, dtype=torch.bfloat16)
+        )
+        self.requires_grad_(False)
+
+    def load_weights(self, loader: SafetensorLoader, prefix: str, device: Union[str, torch.device]) -> None:
+        with torch.no_grad():
+            self.norm1.weight.copy_(loader.tensor(f"{prefix}.norm1.weight", device=device))
+            self.norm1.bias.copy_(loader.tensor(f"{prefix}.norm1.bias", device=device))
+            self.norm2.weight.copy_(loader.tensor(f"{prefix}.norm2.weight", device=device))
+            self.norm2.bias.copy_(loader.tensor(f"{prefix}.norm2.bias", device=device))
+            loader.load_linear(self.qkv, f"{prefix}.attn.qkv", device=device)
+            loader.load_linear(self.proj, f"{prefix}.attn.proj", device=device)
+            loader.load_linear(self.linear_fc1, f"{prefix}.mlp.linear_fc1", device=device)
+            loader.load_linear(self.linear_fc2, f"{prefix}.mlp.linear_fc2", device=device)
+
+    def forward(self, x: torch.Tensor, rot_cos: torch.Tensor, rot_sin: torch.Tensor) -> torch.Tensor:
+        N, S, D = x.shape
+        q, k, v = self.qkv(self.norm1(x)).view(N, S, 3, self.num_heads, self.head_dim).unbind(2)
+        q = apply_rope_cos_sin(q, rot_cos, rot_sin)
+        k = apply_rope_cos_sin(k, rot_cos, rot_sin)
+        attn = (
+            F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
+            .transpose(1, 2)
+            .reshape(N, S, D)
+        )
+        x = x + self.proj(attn)
+        return x + self.linear_fc2(F.gelu(self.linear_fc1(self.norm2(x)), approximate="tanh"))
+
+
+class Qwen3VLVisionTower(nn.Module):
+    """Multi-camera Qwen3-VL / Cosmos-Reason2 vision encoder with 2x2 merging and DeepStack features."""
+
+    def __init__(
+        self,
+        *,
+        hidden_size: int = 1024,
+        out_hidden_size: int = 2048,
+        intermediate_size: int = 4096,
+        num_layers: int = 24,
+        num_heads: int = 16,
+        image_size: int = 256,
+        patch_size: int = 16,
+        spatial_merge_size: int = 2,
+        temporal_patch_size: int = 2,
+        num_position_embeddings: int = 2304,
+        deepstack_visual_indexes: Sequence[int] = (5, 11, 17),
+        rope_theta: float = 10000.0,
+        eps: float = 1e-6,
+        device: Optional[Union[str, torch.device]] = None,
+    ) -> None:
+        super().__init__()
+        factor = patch_size * spatial_merge_size
+        if image_size % factor != 0:
+            raise ValueError(f"image_size ({image_size}) must be divisible by patch_size * spatial_merge_size ({factor})")
+        side = int(math.isqrt(num_position_embeddings))
+        if side * side != num_position_embeddings:
+            raise ValueError(f"num_position_embeddings ({num_position_embeddings}) must be a perfect square")
+
+        self.hidden_size = hidden_size
+        self.out_hidden_size = out_hidden_size
+        self.image_size = image_size
+        self.patch_size = patch_size
+        self.spatial_merge_size = spatial_merge_size
+        self.temporal_patch_size = temporal_patch_size
+        self.grid_h = image_size // patch_size
+        self.grid_w = image_size // patch_size
+        self.num_patches = self.grid_h * self.grid_w
+        self.num_merged_patches = self.num_patches // (spatial_merge_size ** 2)
+        self.deepstack_visual_indexes = tuple(int(i) for i in deepstack_visual_indexes)
+
+        in_patch_dim = 3 * temporal_patch_size * patch_size * patch_size
+        self.patch_embed = mark_sliceable(
+            nn.Linear(in_patch_dim, hidden_size, bias=True, device=device, dtype=torch.bfloat16)
+        )
+        self.pos_embed = nn.Embedding(num_position_embeddings, hidden_size, device=device, dtype=torch.bfloat16)
+        self.blocks = nn.ModuleList(
+            [
+                mark_sliceable(
+                    Qwen3VLVisionBlock(
+                        hidden_size=hidden_size,
+                        num_heads=num_heads,
+                        intermediate_size=intermediate_size,
+                        eps=eps,
+                        device=device,
+                    )
+                )
+                for _ in range(num_layers)
+            ]
+        )
+        self.merger = mark_sliceable(
+            Qwen3VLVisionPatchMerger(
+                hidden_size=hidden_size,
+                out_hidden_size=out_hidden_size,
+                spatial_merge_size=spatial_merge_size,
+                use_postshuffle_norm=False,
+                eps=eps,
+                device=device,
+            )
+        )
+        self.deepstack_mergers = nn.ModuleList(
+            [
+                mark_sliceable(
+                    Qwen3VLVisionPatchMerger(
+                        hidden_size=hidden_size,
+                        out_hidden_size=out_hidden_size,
+                        spatial_merge_size=spatial_merge_size,
+                        use_postshuffle_norm=True,
+                        eps=eps,
+                        device=device,
+                    )
+                )
+                for _ in self.deepstack_visual_indexes
+            ]
+        )
+
+        m = spatial_merge_size
+        hpos, wpos = torch.meshgrid(
+            torch.arange(self.grid_h, dtype=torch.long),
+            torch.arange(self.grid_w, dtype=torch.long),
+            indexing="ij",
+        )
+        row = hpos.reshape(self.grid_h // m, m, self.grid_w // m, m).transpose(1, 2).flatten()
+        col = wpos.reshape(self.grid_h // m, m, self.grid_w // m, m).transpose(1, 2).flatten()
+
+        def _bilinear_axis(idx: torch.Tensor, length: int) -> Tuple[torch.Tensor, torch.Tensor]:
+            src = idx.float() * float(side - 1) / float(max(length - 1, 1))
+            fl = torch.floor(src)
+            offs = torch.tensor([0, 1], dtype=torch.long)
+            taps = (fl.long().unsqueeze(1) + offs.unsqueeze(0)).clamp(0, side - 1)
+            wts = (1.0 - (src.unsqueeze(1) - fl.unsqueeze(1) - offs.float().unsqueeze(0)).abs()).clamp(min=0.0)
+            return taps, wts
+
+        h_taps, h_wts = _bilinear_axis(row, self.grid_h)
+        w_taps, w_wts = _bilinear_axis(col, self.grid_w)
+        interp_idx = (h_taps[:, :, None] * side + w_taps[:, None, :]).reshape(-1, 4)
+        interp_wts = (h_wts[:, :, None] * w_wts[:, None, :]).reshape(-1, 4)
+        self.register_buffer("interp_indices", interp_idx.to(device=device))
+        self.register_buffer("interp_weights", interp_wts.to(device=device))
+
+        head_dim = hidden_size // num_heads
+        spatial_dim = head_dim // 2
+        inv_freq = 1.0 / (rope_theta ** (torch.arange(0, spatial_dim, 2, dtype=torch.float32) / float(spatial_dim)))
+        freq_hw = torch.cat([row.float().unsqueeze(-1) * inv_freq, col.float().unsqueeze(-1) * inv_freq], dim=-1)
+        angles = torch.cat([freq_hw, freq_hw], dim=-1)
+        self.register_buffer("rot_cos", torch.cos(angles).to(device=device))
+        self.register_buffer("rot_sin", torch.sin(angles).to(device=device))
+        self.requires_grad_(False)
+
+    def load_weights(self, loader: SafetensorLoader, prefix: str, device: Union[str, torch.device]) -> None:
+        with torch.no_grad():
+            conv_w = loader.tensor(f"{prefix}.patch_embed.proj.weight", device=device)
+            self.patch_embed.weight.copy_(conv_w.reshape(self.hidden_size, -1))
+            self.patch_embed.bias.copy_(loader.tensor(f"{prefix}.patch_embed.proj.bias", device=device))
+            self.pos_embed.weight.copy_(loader.tensor(f"{prefix}.pos_embed.weight", device=device))
+            for idx, blk in enumerate(self.blocks):
+                blk.load_weights(loader, f"{prefix}.blocks.{idx}", device)
+            self.merger.load_weights(loader, f"{prefix}.merger", device)
+            for idx, dsm in enumerate(self.deepstack_mergers):
+                dsm.load_weights(loader, f"{prefix}.deepstack_merger_list.{idx}", device)
+
+    def forward(self, images: torch.Tensor) -> Tuple[torch.Tensor, List[torch.Tensor]]:
+        """Encodes [B, num_cams, 3, H, W] in [0, 1] -> ([B, num_cams, merged_patches, out_dim], deepstack_list)."""
+        images = images * 2.0 - 1.0
+        B, Cams, C, H, W = images.shape
+        p = self.patch_size
+        m = self.spatial_merge_size
+        t_p = self.temporal_patch_size
+        gh, gw = H // p, W // p
+        flat_patches = (
+            images.reshape(B * Cams, C, gh // m, m, p, gw // m, m, p)
+            .permute(0, 2, 5, 3, 6, 1, 4, 7)
+            .unsqueeze(6)
+            .expand(-1, -1, -1, -1, -1, -1, t_p, -1, -1)
+            .reshape(B * Cams, gh * gw, C * t_p * p * p)
+        )
+        pos = (self.pos_embed(self.interp_indices) * self.interp_weights.unsqueeze(-1)).sum(dim=1).to(flat_patches.dtype)
+        x = self.patch_embed(flat_patches) + pos.unsqueeze(0)
+
+        ds_map = {layer_i: ds_i for ds_i, layer_i in enumerate(self.deepstack_visual_indexes)}
+        deepstack_outs: List[torch.Tensor] = []
+        for idx, blk in enumerate(self.blocks):
+            x = blk(x, self.rot_cos, self.rot_sin)
+            ds_idx = ds_map.get(idx)
+            if ds_idx is not None:
+                ds_feat = self.deepstack_mergers[ds_idx](x).reshape(B, Cams * self.num_merged_patches, self.out_hidden_size)
+                deepstack_outs.append(ds_feat)
+
+        merged = self.merger(x).view(B, Cams, self.num_merged_patches, self.out_hidden_size)
+        return merged, deepstack_outs
 
 
 class DirectActionHead(FastHead):

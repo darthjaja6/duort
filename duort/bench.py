@@ -46,12 +46,19 @@ def run_single_sweep(
     precision: str,
     slow_devices: Optional[List[int]],
     fast_devices: Optional[List[int]],
+    embodiment_tag: Optional[str] = None,
+    embodiment_id: Optional[int] = None,
 ) -> Dict[str, Any]:
     gc.collect()
     torch.cuda.empty_cache()
     for d in range(torch.cuda.device_count()):
         torch.cuda.reset_peak_memory_stats(d)
 
+    model_kw: Dict[str, Any] = {}
+    if embodiment_tag is not None:
+        model_kw["embodiment_tag"] = embodiment_tag
+    if embodiment_id is not None:
+        model_kw["embodiment_id"] = embodiment_id
     with Engine(
         model,
         num_streams=num_streams,
@@ -63,6 +70,7 @@ def run_single_sweep(
         slow_batch_size=min(4, num_streams),
         fast_precision=precision,
         prompt="pick up the object",
+        model_kwargs=model_kw or None,
     ) as engine:
         R = len(engine.active_slow_devices)
         F_cnt = len(engine.active_fast_devices)
@@ -178,6 +186,8 @@ def add_bench_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--fast-hz", type=float, default=20.0, help="Fast chunk request rate in Hz (default: 20.0)")
     parser.add_argument("--deadline-ms", type=float, default=25.0, help="Fast batching deadline in ms (default: 25.0)")
     parser.add_argument("--precision", choices=["auto", "bf16", "fp8"], default="auto", help="Fast head precision")
+    parser.add_argument("--embodiment-tag", type=str, default=None, help="Optional GR00T embodiment tag")
+    parser.add_argument("--embodiment-id", type=int, default=None, help="Optional explicit embodiment projector ID")
     parser.add_argument("--slow-devices", type=str, default=None, help="Comma-separated Slow GPU IDs (e.g. '0')")
     parser.add_argument("--fast-devices", type=str, default=None, help="Comma-separated Fast GPU IDs (e.g. '1,2,3')")
     parser.add_argument("--out-json", type=str, default=None, help="Optional output JSON path")
@@ -217,6 +227,8 @@ def run_from_args(args: argparse.Namespace) -> None:
             precision=prec,
             slow_devices=slow_devs,
             fast_devices=fast_devs,
+            embodiment_tag=args.embodiment_tag,
+            embodiment_id=args.embodiment_id,
         )
         rows.append(row)
 
