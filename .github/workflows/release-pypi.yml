@@ -1,0 +1,81 @@
+name: Release PyPI Packages
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+jobs:
+  build-sdist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install --upgrade build "setuptools>=77" wheel
+      - run: python -m build --sdist --no-isolation --skip-dependency-check
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/*.tar.gz
+
+  build-linux-cuda-wheels:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+    container:
+      image: nvidia/cuda:12.8.0-devel-ubuntu22.04
+    steps:
+      - name: Install system packages
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update && apt-get install -y --no-install-recommends \
+            software-properties-common curl git g++ patchelf ca-certificates && \
+          add-apt-repository ppa:deadsnakes/ppa -y && \
+          apt-get update && apt-get install -y --no-install-recommends \
+            python${{ matrix.python-version }} \
+            python${{ matrix.python-version }}-dev \
+            python${{ matrix.python-version }}-venv && \
+          rm -rf /var/lib/apt/lists/*
+      - uses: actions/checkout@v4
+      - name: Build and repair manylinux wheel
+        env:
+          TORCH_CUDA_ARCH_LIST: "8.0;8.6;8.9;9.0;12.0+PTX"
+          DUORT_PORTABLE_WHEEL: "1"
+        run: |
+          python${{ matrix.python-version }} -m venv /tmp/venv
+          /tmp/venv/bin/pip install --upgrade pip "setuptools>=77" wheel build auditwheel
+          /tmp/venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cu128
+          /tmp/venv/bin/pip wheel . --no-build-isolation --no-deps -w raw_dist/
+          /tmp/venv/bin/auditwheel repair raw_dist/*.whl \
+            --plat manylinux_2_35_x86_64 \
+            --exclude libtorch.so \
+            --exclude libtorch_cpu.so \
+            --exclude libtorch_cuda.so \
+            --exclude libtorch_python.so \
+            --exclude libc10.so \
+            --exclude libc10_cuda.so \
+            --exclude libcudart.so.12 \
+            --exclude libcuda.so.1 \
+            -w dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-py${{ matrix.python-version }}
+          path: dist/*.whl
+
+  publish-pypi:
+    if: github.event_name == 'release'
+    needs: [build-sdist, build-linux-cuda-wheels]
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist*
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1

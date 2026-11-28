@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=77", "wheel", "torch>=2.5"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "duort"
+version = "0.1.0"
+description = "Fast serving engine for System 1 + System 2 robot policies"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.5",
+    "safetensors>=0.4",
+    "tokenizers>=0.19",
+]
+
+[project.optional-dependencies]
+serve = [
+    "websockets>=13.0",
+    "msgpack>=1.0",
+    "numpy>=1.24",
+]
+orbax = [
+    "tensorstore>=0.1.60",
+    "numpy>=1.24",
+]
+all = [
+    "websockets>=13.0",
+    "msgpack>=1.0",
+    "numpy>=1.24",
+    "tensorstore>=0.1.60",
+]
+
+[project.scripts]
+duort = "duort.cli:main"
+
+[project.urls]
+Repository = "https://github.com/duort-project/duort"
+
+[tool.setuptools.packages.find]
+include = ["duort*"]

@@ -1,0 +1,12 @@
+.git
+.github
+__pycache__
+*.pyc
+*.pyo
+*.so
+build
+dist
+*.egg-info
+benchmarks
+docs
+examples
