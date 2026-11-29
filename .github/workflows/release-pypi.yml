@@ -47,10 +47,10 @@ jobs:
           DUORT_PORTABLE_WHEEL: "1"
         run: |
           python${{ matrix.python-version }} -m venv /tmp/venv
-          /tmp/venv/bin/pip install --upgrade pip "setuptools>=77" wheel build auditwheel
+          /tmp/venv/bin/pip install --upgrade pip "setuptools>=77" wheel build auditwheel "patchelf>=0.17"
           /tmp/venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cu128
           /tmp/venv/bin/pip wheel . --no-build-isolation --no-deps -w raw_dist/
-          /tmp/venv/bin/auditwheel repair raw_dist/*.whl \
+          PATH="/tmp/venv/bin:$PATH" /tmp/venv/bin/auditwheel repair raw_dist/*.whl \
             --plat manylinux_2_35_x86_64 \
             --exclude libtorch.so \
             --exclude libtorch_cpu.so \
@@ -70,8 +70,6 @@ jobs:
     if: github.event_name == 'release'
     needs: [build-sdist, build-linux-cuda-wheels]
     runs-on: ubuntu-latest
-    permissions:
-      id-token: write
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -79,3 +77,6 @@ jobs:
           path: dist
           merge-multiple: true
       - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          attestations: false
