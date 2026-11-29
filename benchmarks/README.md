@@ -72,18 +72,30 @@ Evaluating NVIDIA's static-trained `GR00T-N1.7-LIBERO` checkpoints (`Qwen3-VL` +
 | `1x RTX 4090` (`30` Eps, `object`) | `N = 8` | Batched Sync (`K = 8`) | 16.7% (5/30) | 10.0% / 10.0% / 30.0% | 14.74 s (14.99 vs. 9.79 s, **1.53x**) | 18.4% | 2.40 | 90.6 / 90.7 ms |
 | `1x RTX 4090` (`30` Eps, `object`) | `N = 8` | **DuoRT** (`K = 4`, `FP8`) | **33.3% (10/30)** | **30.0% / 30.0% / 40.0%** | **13.59 s** | **0.1%** | **6.49 (2.70x)** | **22.9 / 23.0 ms** |
 
-## 2. Multi-Model Serving Throughput & Tail Latency
+## 2. Supported Models Scorecard (`1x RTX 4090`)
 
-Each stream drives `2 Hz` Slow camera updates, `20 Hz` Fast chunk requests (`FP8` Fast heads on `SM89+`), and `500 Hz` action polling against a `BF16` multi-stream PyTorch `SDPA` + per-stream lock baseline ([`baselines.py`](./baselines.py)).
+Every supported model is benchmarked on the same **`1x RTX 4090` (`24 GB`)** workstation (`Colocated` Slow + Fast) under `2 Hz` Slow camera updates, `20 Hz` Fast chunk requests (`FP8` Fast heads + micro-sliced `BF16` Slow VLM), and `500 Hz` continuous action polling against a multi-stream `BF16` PyTorch `SDPA` + per-stream lock baseline ([`baselines.py`](./baselines.py)):
 
-- **Max Streams at SLO**: Highest stream count meeting `Chunk P99 <= deadline`, `0` underruns, and `Slow staleness P99 <= 950 ms` (the PyTorch baseline misses the latency/underrun SLO at `1` stream).
-- **FP8 Accuracy**: `FP8` Fast heads retain `>0.999` cosine similarity against `BF16` on `GR00T-N1.7`, `GR00T-N1.5`, and `pi05`, and `>0.993` on `SmolVLA`.
-- **Placement**: `Colocated` runs Slow and Fast on each GPU; `1S : 1F` and `1S : 3F` dedicate 1 GPU to Slow VLM and 1 or 3 GPUs to Fast action heads (`Chunk P99` and `VRAM` measured at `Max Streams at SLO`).
+- **`1-Robot` Chunk `P50`**: Single-stream chunk generation latency under concurrent `2 Hz` camera updates.
+- **Max Streams at SLO**: Highest stream count meeting `Chunk P99 <= deadline`, `0` underruns, and `Slow staleness P99 <= 950 ms` (the PyTorch baseline misses the latency/underrun SLO at `1` stream across all models).
+- **Zero-Underrun Capacity**: Highest concurrent stream count sustaining `500 Hz` polling with `0` action underruns (`Peak VRAM` reported up to `Zero-Underrun Capacity`).
+
+| Model (Deadline) | `1-Robot` Chunk `P50`<br>(DuoRT vs. PyTorch) | Max Streams at SLO<br>(`P99`: DuoRT vs. PyTorch) | Zero-Underrun Capacity<br>(`P99`: DuoRT vs. PyTorch) | Peak VRAM | `FP8` Fidelity<br>(`Cos Sim`) | Raw Log |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `lerobot/pi05_base` (35 ms) | **22.5 ms** vs. 147.0 ms (**6.5x**) | **1** (**23.9 ms** vs. 271.6 ms, 11.4x) | **2** (**44.3 ms** vs. 181.6 ms) | **5.55 GB** | `0.9993` | [`json`](./results_rtx4090_1gpu.json) |
+| `nvidia/GR00T-N1.7-3B` (35 ms) | **12.8 ms** vs. 31.6 ms (**2.5x**) | **8** (**33.9 ms** vs. 75.8 ms, 2.2x) | **8** (**33.9 ms** vs. 75.8 ms) | **4.84 GB** | `0.9999` | [`json`](./results_gr00t_n17_rtx4090_1gpu.json) |
+| `nvidia/GR00T-N1.5-3B` (25 ms) | **8.8 ms** vs. 24.8 ms (**2.8x**) | **8** (**24.0 ms** vs. 43.7 ms, 1.8x) | **20** (**31.5 ms** vs. 100.9 ms) | **3.89 GB** | `0.9998` | [`json`](./results_gr00t_n15_rtx4090_1gpu.json) |
+| `lerobot/smolvla_base` (25 ms) | **8.7 ms** vs. 98.6 ms (**11.3x**) | **8** (**24.4 ms** vs. 136.1 ms, 5.6x) | **12** (**28.7 ms** vs. 177.9 ms) | **0.98 GB** | `0.9934` | [`json`](./results_smolvla_rtx4090_1gpu.json) |
+
+## 3. Multi-GPU Disaggregation & Pipeline Parallelism
+
+### 3.1 Multi-GPU & Workstation Scaling
+
+`Colocated` runs Slow and Fast on each GPU; `1S : 1F` and `1S : 3F` dedicate 1 GPU to Slow VLM and 1 or 3 GPUs to Fast action heads (`Chunk P99` and `VRAM` measured at `Max Streams at SLO`):
 
 | Model (Deadline) | Hardware & Placement | Max Streams at SLO | Chunk `P99` (DuoRT vs. PyTorch) | Zero-Underrun Capacity | Peak GPU / Total VRAM |
 | :--- | :--- | :---: | :---: | :---: | :---: |
 | `nvidia/GR00T-N1.7-3B` (25 ms) | `1x RTX 5090` (`Colocated`) | **8** | **24.06 ms** vs. 224.5 ms (9.3x) | 16 streams (**29.2 ms** vs. 245.7 ms `P99`) | 4.83 / 4.83 GB |
-| `nvidia/GR00T-N1.7-3B` (35 ms) | `1x RTX 4090` (`Colocated`) | **8** | **33.86 ms** vs. 76.8 ms (2.3x) | 8 streams | 4.81 / 4.81 GB |
 | `nvidia/GR00T-N1.5-3B` (25 ms) | `4x H100 SXM` (`1S : 3F`) | **12** | **9.56 ms** vs. 393.8 ms (41.2x) | 48 streams (**13.3 ms** vs. 447.9 ms `P99`) | 2.67 / 6.95 GB |
 | `nvidia/GR00T-N1.5-3B` (25 ms) | `2x H100 SXM` (`1S : 1F`) | **8** | **10.38 ms** vs. 125.6 ms (12.1x) | 32 streams | 3.23 / 4.73 GB |
 | `nvidia/GR00T-N1.5-3B` (25 ms) | `1x H100 SXM` (`Colocated`) | **8** | **22.12 ms** vs. 150.6 ms (6.8x) | 32 streams | 3.98 / 3.98 GB |
@@ -92,12 +104,10 @@ Each stream drives `2 Hz` Slow camera updates, `20 Hz` Fast chunk requests (`FP8
 | `lerobot/pi05_base` (30 ms) | `1x H100 SXM` (`Colocated`) | **1** | **28.31 ms** vs. 457.4 ms (16.2x) | 2 streams | 6.15 / 6.15 GB |
 | `lerobot/pi05_base` (30 ms) | `2x RTX PRO 6000` (`1S : 1F`) | **1** | **23.71 ms** vs. 381.9 ms (16.1x) | 2 streams | 5.35 / 6.63 GB |
 | `lerobot/pi05_base` (30 ms) | `1x RTX PRO 6000` (`Colocated`) | **1** | **28.82 ms** vs. 394.9 ms (13.7x) | 2 streams | 6.10 / 6.10 GB |
-| `lerobot/pi05_base` (35 ms) | `1x RTX 4090` (`Colocated`) | **1** | **23.90 ms** vs. 271.6 ms (11.4x) | 2 streams | 5.49 / 5.49 GB |
 | `lerobot/smolvla_base` (25 ms) | `2x RTX PRO 6000` (`1S : 1F`) | **12** | **22.98 ms** vs. 292.1 ms (12.7x) | 16 streams (**24.4 ms** vs. 294.5 ms `P99`) | 1.05 / 1.53 GB |
 | `lerobot/smolvla_base` (25 ms) | `1x RTX PRO 6000` (`Colocated`) | **12** | **24.11 ms** vs. 360.5 ms (15.0x) | 16 streams | 1.19 / 1.19 GB |
-| `lerobot/smolvla_base` (25 ms) | `1x RTX 4090` (`Colocated`) | **8** | **24.36 ms** vs. 136.1 ms (5.6x) | 12 streams | 0.89 / 0.89 GB |
 
-## 3. Multi-GPU Disaggregation & Pipeline Parallelism (`lerobot/pi05_base`, 4 Streams)
+### 3.2 4-GPU Placement & Pipeline Parallelism Matrix (`lerobot/pi05_base`, 4 Streams)
 
 All placements below run with `0` underruns:
 
@@ -111,6 +121,16 @@ All placements below run with `0` underruns:
 ## 4. Reproduce
 
 ```bash
+# Standardized single-GPU model scorecard (1x RTX 4090)
+python -m benchmarks.run_suite --model lerobot/pi05_base --mode colocated --deadline-ms 35 --streams 1,2,4,8
+python -m benchmarks.run_suite --model nvidia/GR00T-N1.7-3B --embodiment-tag REAL_G1 --mode colocated --deadline-ms 35 --streams 1,2,4,8,12,16,20
+python -m benchmarks.run_suite --model nvidia/GR00T-N1.5-3B --mode colocated --deadline-ms 25 --streams 1,2,4,8,12,16,20
+python -m benchmarks.run_suite --model lerobot/smolvla_base --mode colocated --deadline-ms 25 --streams 1,4,8,12,16,20
+
+# Multi-GPU disaggregation & pipeline parallelism suites
+python -m benchmarks.run_suite --model nvidia/GR00T-N1.5-3B --mode custom --slow-devices 0 --fast-devices 1,2,3 --deadline-ms 25 --streams 4,12,24,32,42,48
+python -m benchmarks.run_suite --model lerobot/pi05_base --mode four_gpu_matrix --deadline-ms 30 --streams 4,8,12,16,24,32
+
 # Single-robot 1,800-episode LIBERO-Dynamic on static OpenPI pi05_libero (converted to safetensors)
 python -m benchmarks.eval_libero_dynamic --dyn-repo /path/to/LIBERO-Dynamic \
   --checkpoint /path/to/pi05_libero_static --suites dynamic --policies duort \
@@ -134,10 +154,4 @@ python -m benchmarks.eval_libero_dynamic --dyn-repo /path/to/LIBERO-Dynamic \
   --policies sync,duort --streams 1,8 --sync-horizon 8 \
   --slow-every-steps 4 --fast-every-steps 4 --duort-precision fp8 --keep-raw-samples \
   --out-json benchmarks/libero_dynamic_gr00t_n17_object.json
-
-# Multi-model & multi-GPU streaming latency/goodput suites
-python -m benchmarks.run_suite --model lerobot/smolvla_base --mode colocated --deadline-ms 25 --streams 1,4,8,12,16
-python -m benchmarks.run_suite --model nvidia/GR00T-N1.7-3B --embodiment-tag REAL_G1 --mode colocated --deadline-ms 25 --streams 1,2,4,8,12,16
-python -m benchmarks.run_suite --model nvidia/GR00T-N1.5-3B --mode custom --slow-devices 0 --fast-devices 1,2,3 --deadline-ms 25 --streams 4,12,24,32,42,48
-python -m benchmarks.run_suite --model lerobot/pi05_base --mode four_gpu_matrix --deadline-ms 30 --streams 4,8,12,16,24,32
 ```

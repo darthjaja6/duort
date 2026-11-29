@@ -93,26 +93,28 @@ print(actions.shape)                  # torch.Size([1, 6])
 
 ## Supported Models
 
-| Model | System 2 (`SlowBackbone`) | System 1 (`FastHead`) |
-| :--- | :--- | :--- |
-| `lerobot/pi05_base` (+ fine-tuned variants) | PaliGemma-2B | Gemma Action Expert (10-step Flow) |
-| `nvidia/GR00T-N1.7-3B` (+ fine-tuned variants) | Cosmos-Reason2-2B (Qwen3-VL) | AlternateVL-DiT (32-layer, 4-step Flow) |
-| `nvidia/GR00T-N1.5-3B` | Eagle2-VLM (SigLIP + Qwen3-1.7B) | Cross-Attention DiT (16-layer, 4-step Flow) |
-| `lerobot/smolvla_base` (+ fine-tuned variants) | SmolVLM2 (SigLIP + Llama-16L) | SmolLM2 Action Expert (10-step Flow) |
+Measured on a single **`1x RTX 4090` (`24 GB`)** under `2 Hz` camera updates, `20 Hz` chunk requests (`FP8` Fast heads + micro-sliced `BF16` Slow VLM), and `500 Hz` continuous action polling against a multi-stream `BF16` PyTorch `SDPA` baseline:
+
+| Model (`System 2` + `System 1`) | `1-Robot` Chunk `P50`<br>(DuoRT vs. PyTorch) | Zero-Underrun Robots / GPU<br>(`P99`: DuoRT vs. PyTorch) | Peak VRAM | `FP8` Fidelity<br>(`Cos Sim`) |
+| :--- | :---: | :---: | :---: | :---: |
+| **`lerobot/pi05_base`** (+ fine-tuned)<br>PaliGemma-2B + Gemma Expert (10-step Flow) | **22.5 ms** vs. 147.0 ms (**6.5x**) | **2** (**44.3 ms** vs. 181.6 ms) | **5.55 GB** | `0.9993` |
+| **`nvidia/GR00T-N1.7-3B`** (+ fine-tuned)<br>Qwen3-VL-2B + AlternateVL-DiT (32L, 4-step) | **12.8 ms** vs. 31.6 ms (**2.5x**) | **8** (**33.9 ms** vs. 75.8 ms) | **4.84 GB** | `0.9999` |
+| **`nvidia/GR00T-N1.5-3B`**<br>Eagle2-VLM + Cross-Attn DiT (16L, 4-step) | **8.8 ms** vs. 24.8 ms (**2.8x**) | **20** (**31.5 ms** vs. 100.9 ms) | **3.89 GB** | `0.9998` |
+| **`lerobot/smolvla_base`** (+ fine-tuned)<br>SmolVLM2 + SmolLM2 Expert (10-step Flow) | **8.7 ms** vs. 98.6 ms (**11.3x**) | **12** (**28.7 ms** vs. 177.9 ms) | **0.98 GB** | `0.9934` |
 
 To serve a custom System 1 + System 2 policy, subclass `SlowBackbone` and `FastHead` connected by a `TemporalChannel` (`mode="hidden"` or `mode="kv"`), register a Hugging Face loader via `@ModelRegistry.register`, or wire custom stages with `@engine.stage`—see [examples/custom_model.py](./examples/custom_model.py).
 
 ## Benchmarks
 
-Across mainstream pure-PyTorch VLAs, DuoRT cuts multi-stream tail latency by orders of magnitude over multi-stream PyTorch on the same hardware, while Slow/Fast multi-GPU disaggregation and pipeline parallelism cut 3B+ VLA cluster VRAM by **45–59%**:
+Beyond single-GPU workstation serving, DuoRT disaggregates Slow VLMs and Fast action heads (`1S : 1F`, `1S : 3F`) and pipelines large Slow backbones across GPUs—cutting 3B+ VLA cluster VRAM by **45–59%** while scaling fleet capacity with zero control underruns:
 
-| Model | GPUs | Concurrent Robots | Tail Latency (`P99`: DuoRT vs. PyTorch) |
+| Model | Multi-GPU Placement | Concurrent Robots | Tail Latency (`P99`: DuoRT vs. PyTorch) |
 | :--- | :--- | :---: | :---: |
 | **`pi05` (3.3B)** | `4x H100 SXM` (`Colocated`) | 4 | **26.8 ms** vs. 2.94 s (**109.7x lower**) |
 | **`GR00T-N1.5` (3B)** | `4x H100 SXM` (`1S : 3F`) | 48 | **13.3 ms** vs. 447.9 ms (**33.6x lower**) |
 | **`SmolVLA` (450M)** | `2x RTX PRO 6000` (`1S : 1F`) | 16 | **24.4 ms** vs. 294.5 ms (**12.1x lower**) |
 
-Full [`LIBERO-Dynamic`](https://github.com/renshaojie233/LIBERO-Dynamic) and `LIBERO` results, Slow/Fast disaggregation VRAM matrices, and reproduction commands → [benchmarks/README.md](./benchmarks/README.md).
+Full [`LIBERO-Dynamic`](https://github.com/renshaojie233/LIBERO-Dynamic) and `LIBERO` results, `RTX 4090` / `RTX 5090` per-model tables, Slow/Fast disaggregation VRAM matrices, and reproduction commands → [benchmarks/README.md](./benchmarks/README.md).
 
 ## License
 
