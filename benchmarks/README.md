@@ -78,14 +78,14 @@ Every supported model is benchmarked on the same **`1x RTX 4090` (`24 GB`)** wor
 
 - **`1-Robot` Chunk `P50`**: Single-stream chunk generation latency under concurrent `2 Hz` camera updates.
 - **Max Streams at SLO**: Highest stream count meeting `Chunk P99 <= deadline`, `0` underruns, and `Slow staleness P99 <= 950 ms` (the PyTorch baseline misses the latency/underrun SLO at `1` stream across all models).
-- **Zero-Underrun Capacity**: Highest concurrent stream count sustaining `500 Hz` polling with `0` action underruns (`Peak VRAM` reported up to `Zero-Underrun Capacity`).
+- **Zero-Underrun Capacity**: Highest concurrent stream count sustaining `500 Hz` polling with `0` action underruns (`Peak VRAM` reported up to `Zero-Underrun Capacity`; `run_suite.py` also verifies `>0.99` action cosine similarity against uncompiled `BF16` reference outputs before each run).
 
-| Model (Deadline) | `1-Robot` Chunk `P50`<br>(DuoRT vs. PyTorch) | Max Streams at SLO<br>(`P99`: DuoRT vs. PyTorch) | Zero-Underrun Capacity<br>(`P99`: DuoRT vs. PyTorch) | Peak VRAM | `FP8` Fidelity<br>(`Cos Sim`) | Raw Log |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `lerobot/pi05_base` (35 ms) | **22.5 ms** vs. 147.0 ms (**6.5x**) | **1** (**23.9 ms** vs. 271.6 ms, 11.4x) | **2** (**44.3 ms** vs. 181.6 ms) | **5.55 GB** | `0.9993` | [`json`](./results_rtx4090_1gpu.json) |
-| `nvidia/GR00T-N1.7-3B` (35 ms) | **12.8 ms** vs. 31.6 ms (**2.5x**) | **8** (**33.9 ms** vs. 75.8 ms, 2.2x) | **8** (**33.9 ms** vs. 75.8 ms) | **4.84 GB** | `0.9999` | [`json`](./results_gr00t_n17_rtx4090_1gpu.json) |
-| `nvidia/GR00T-N1.5-3B` (25 ms) | **8.8 ms** vs. 24.8 ms (**2.8x**) | **8** (**24.0 ms** vs. 43.7 ms, 1.8x) | **20** (**31.5 ms** vs. 100.9 ms) | **3.89 GB** | `0.9998` | [`json`](./results_gr00t_n15_rtx4090_1gpu.json) |
-| `lerobot/smolvla_base` (25 ms) | **8.7 ms** vs. 98.6 ms (**11.3x**) | **8** (**24.4 ms** vs. 136.1 ms, 5.6x) | **12** (**28.7 ms** vs. 177.9 ms) | **0.98 GB** | `0.9934` | [`json`](./results_smolvla_rtx4090_1gpu.json) |
+| Model (Deadline) | `1-Robot` Chunk `P50`<br>(DuoRT vs. PyTorch) | Max Streams at SLO<br>(`P99`: DuoRT vs. PyTorch) | Zero-Underrun Capacity<br>(`P99`: DuoRT vs. PyTorch) | Peak VRAM | Raw Log |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `lerobot/pi05_base` (35 ms) | **22.5 ms** vs. 147.0 ms (**6.5x**) | **1** (**23.9 ms** vs. 271.6 ms, 11.4x) | **2** (**44.3 ms** vs. 181.6 ms) | **5.55 GB** | [`json`](./results_rtx4090_1gpu.json) |
+| `nvidia/GR00T-N1.7-3B` (35 ms) | **12.8 ms** vs. 31.6 ms (**2.5x**) | **8** (**33.9 ms** vs. 75.8 ms, 2.2x) | **8** (**33.9 ms** vs. 75.8 ms) | **4.84 GB** | [`json`](./results_gr00t_n17_rtx4090_1gpu.json) |
+| `nvidia/GR00T-N1.5-3B` (25 ms) | **8.8 ms** vs. 24.8 ms (**2.8x**) | **8** (**24.0 ms** vs. 43.7 ms, 1.8x) | **20** (**31.5 ms** vs. 100.9 ms) | **3.89 GB** | [`json`](./results_gr00t_n15_rtx4090_1gpu.json) |
+| `lerobot/smolvla_base` (25 ms) | **8.7 ms** vs. 98.6 ms (**11.3x**) | **8** (**24.4 ms** vs. 136.1 ms, 5.6x) | **12** (**28.7 ms** vs. 177.9 ms) | **0.98 GB** | [`json`](./results_smolvla_rtx4090_1gpu.json) |
 
 ## 3. Multi-GPU Disaggregation & Pipeline Parallelism
 

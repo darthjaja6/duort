@@ -95,12 +95,12 @@ print(actions.shape)                  # torch.Size([1, 6])
 
 Measured on a single **`1x RTX 4090` (`24 GB`)** under `2 Hz` camera updates, `20 Hz` chunk requests (`FP8` Fast heads + micro-sliced `BF16` Slow VLM), and `500 Hz` continuous action polling against a multi-stream `BF16` PyTorch `SDPA` baseline:
 
-| Model (`System 2` + `System 1`) | `1-Robot` Chunk `P50`<br>(DuoRT vs. PyTorch) | Zero-Underrun Robots / GPU<br>(`P99`: DuoRT vs. PyTorch) | Peak VRAM | `FP8` Fidelity<br>(`Cos Sim`) |
-| :--- | :---: | :---: | :---: | :---: |
-| **`lerobot/pi05_base`** (+ fine-tuned)<br>PaliGemma-2B + Gemma Expert (10-step Flow) | **22.5 ms** vs. 147.0 ms (**6.5x**) | **2** (**44.3 ms** vs. 181.6 ms) | **5.55 GB** | `0.9993` |
-| **`nvidia/GR00T-N1.7-3B`** (+ fine-tuned)<br>Qwen3-VL-2B + AlternateVL-DiT (32L, 4-step) | **12.8 ms** vs. 31.6 ms (**2.5x**) | **8** (**33.9 ms** vs. 75.8 ms) | **4.84 GB** | `0.9999` |
-| **`nvidia/GR00T-N1.5-3B`**<br>Eagle2-VLM + Cross-Attn DiT (16L, 4-step) | **8.8 ms** vs. 24.8 ms (**2.8x**) | **20** (**31.5 ms** vs. 100.9 ms) | **3.89 GB** | `0.9998` |
-| **`lerobot/smolvla_base`** (+ fine-tuned)<br>SmolVLM2 + SmolLM2 Expert (10-step Flow) | **8.7 ms** vs. 98.6 ms (**11.3x**) | **12** (**28.7 ms** vs. 177.9 ms) | **0.98 GB** | `0.9934` |
+| Model (`System 2` + `System 1`) | `1-Robot` Chunk `P50`<br>(DuoRT vs. PyTorch) | Zero-Underrun Robots / GPU<br>(`P99`: DuoRT vs. PyTorch) | Peak VRAM |
+| :--- | :---: | :---: | :---: |
+| **`lerobot/pi05_base`** (+ fine-tuned)<br>PaliGemma-2B + Gemma Expert (10-step Flow) | **22.5 ms** vs. 147.0 ms (**6.5x**) | **2** (**44.3 ms** vs. 181.6 ms) | **5.55 GB** |
+| **`nvidia/GR00T-N1.7-3B`** (+ fine-tuned)<br>Qwen3-VL-2B + AlternateVL-DiT (32L, 4-step) | **12.8 ms** vs. 31.6 ms (**2.5x**) | **8** (**33.9 ms** vs. 75.8 ms) | **4.84 GB** |
+| **`nvidia/GR00T-N1.5-3B`**<br>Eagle2-VLM + Cross-Attn DiT (16L, 4-step) | **8.8 ms** vs. 24.8 ms (**2.8x**) | **20** (**31.5 ms** vs. 100.9 ms) | **3.89 GB** |
+| **`lerobot/smolvla_base`** (+ fine-tuned)<br>SmolVLM2 + SmolLM2 Expert (10-step Flow) | **8.7 ms** vs. 98.6 ms (**11.3x**) | **12** (**28.7 ms** vs. 177.9 ms) | **0.98 GB** |
 
 To serve a custom System 1 + System 2 policy, subclass `SlowBackbone` and `FastHead` connected by a `TemporalChannel` (`mode="hidden"` or `mode="kv"`), register a Hugging Face loader via `@ModelRegistry.register`, or wire custom stages with `@engine.stage`—see [examples/custom_model.py](./examples/custom_model.py).
 
