@@ -57,6 +57,21 @@ Against static `B = 8` batched synchronous inference (`Synchronous K = 5, N = 8`
 | Python Async | 49.0% (`44 / 46 / 58 / 48%`) | 7.66 s (7.49 vs. 7.32 s, 1.02x) | 3.6% | 2.37 | 578.5 / 828.8 ms |
 | **DuoRT** | **96.0%** (`97 / 98 / 96 / 93%`) | **7.56 s** | **0.8%** | **7.18 (1.47–1.56x)** | **24.2 / 25.1 ms** |
 
+### 1.4 Zero-Retraining `nvidia/GR00T-N1.7-LIBERO` (`1` vs. `8` Robots)
+
+Evaluating NVIDIA's static-trained `GR00T-N1.7-LIBERO` checkpoints (`Qwen3-VL` + `AlternateVL-DiT`, zero dynamic retraining, `20 Hz` real-time control; raw logs in [`libero_dynamic_gr00t_n17_rtx5090.json`](./libero_dynamic_gr00t_n17_rtx5090.json) and [`libero_dynamic_gr00t_n17_rtx4090.json`](./libero_dynamic_gr00t_n17_rtx4090.json)):
+
+| Hardware & Suite | Streams | Deployment | Success | `0.03 / 0.06 / 0.09 m/s` | Time-to-Success (Paired vs. DuoRT) | Robot Stall | Goodput (`tasks/min`) | Chunk `P50 / P99` |
+| :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `1x RTX 5090` (`120` Eps, 4 Suites) | `N = 1` | Synchronous (`K = 8`) | 21.7% (26/120) | 30.0% / 17.5% / 17.5% | 13.96 s (14.01 vs. 10.37 s, **1.35x**) | 20.4% | 0.40 | 108.5 / 170.0 ms |
+| `1x RTX 5090` (`120` Eps, 4 Suites) | `N = 1` | **DuoRT** (`K = 4`, `FP8`) | **27.5% (33/120)** | **17.5% / 30.0% / 35.0%** | **10.44 s** | **0.1%** | **0.67 (1.68x)** | **10.4 / 13.4 ms** |
+| `1x RTX 5090` (`120` Eps, 4 Suites) | `N = 8` | Batched Sync (`K = 8`) | 21.7% (26/120) | 27.5% / 20.0% / 17.5% | 16.51 s (12.88 vs. 10.21 s, **1.26x**) | 22.6% | 3.06 | 121.0 / 178.6 ms |
+| `1x RTX 5090` (`120` Eps, 4 Suites) | `N = 8` | **DuoRT** (`K = 4`, `FP8`) | **24.2% (29/120)** | **30.0% / 25.0% / 17.5%** | **11.24 s** | **0.1%** | **4.54 (1.48x)** | **14.9 / 16.9 ms** |
+| `1x RTX 4090` (`30` Eps, `object`) | `N = 1` | Synchronous (`K = 8`) | 30.0% (9/30) | 20.0% / 30.0% / 40.0% | 15.63 s (14.92 vs. 8.94 s, **1.67x**) | 9.1% | 0.64 | 40.6 / 41.0 ms |
+| `1x RTX 4090` (`30` Eps, `object`) | `N = 1` | **DuoRT** (`K = 4`, `FP8`) | 26.7% (8/30) | 10.0% / 40.0% / 30.0% | **11.56 s** | **0.1%** | 0.64 | **11.0 / 11.0 ms** |
+| `1x RTX 4090` (`30` Eps, `object`) | `N = 8` | Batched Sync (`K = 8`) | 16.7% (5/30) | 10.0% / 10.0% / 30.0% | 14.74 s (14.99 vs. 9.79 s, **1.53x**) | 18.4% | 2.40 | 90.6 / 90.7 ms |
+| `1x RTX 4090` (`30` Eps, `object`) | `N = 8` | **DuoRT** (`K = 4`, `FP8`) | **33.3% (10/30)** | **30.0% / 30.0% / 40.0%** | **13.59 s** | **0.1%** | **6.49 (2.70x)** | **22.9 / 23.0 ms** |
+
 ## 2. Multi-Model Serving Throughput & Tail Latency
 
 Each stream drives `2 Hz` Slow camera updates, `20 Hz` Fast chunk requests (`FP8` Fast heads on `SM89+`), and `500 Hz` action polling against a `BF16` multi-stream PyTorch `SDPA` + per-stream lock baseline ([`baselines.py`](./baselines.py)).
@@ -111,6 +126,14 @@ python -m benchmarks.eval_libero_dynamic --dyn-repo /path/to/LIBERO-Dynamic \
 # Synchronous vs. asynchronous suite on static LIBERO (400 eps) + LIBERO-Dynamic (360 eps)
 python -m benchmarks.eval_libero_dynamic --dyn-repo /path/to/LIBERO-Dynamic \
   --out-json benchmarks/libero_dynamic_eval.json
+
+# GR00T-N1.7-LIBERO dynamic manipulation (per-suite checkpoint, e.g. libero_object)
+python -m benchmarks.eval_libero_dynamic --dyn-repo /path/to/LIBERO-Dynamic \
+  --checkpoint nvidia/GR00T-N1.7-LIBERO:libero_object --model-label nvidia/GR00T-N1.7-LIBERO \
+  --embodiment-tag libero_sim --task-suites libero_object --suites dynamic --latin-probe \
+  --policies sync,duort --streams 1,8 --sync-horizon 8 \
+  --slow-every-steps 4 --fast-every-steps 4 --duort-precision fp8 --keep-raw-samples \
+  --out-json benchmarks/libero_dynamic_gr00t_n17_object.json
 
 # Multi-model & multi-GPU streaming latency/goodput suites
 python -m benchmarks.run_suite --model lerobot/smolvla_base --mode colocated --deadline-ms 25 --streams 1,4,8,12,16

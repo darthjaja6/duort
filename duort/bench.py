@@ -186,7 +186,12 @@ def add_bench_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--fast-hz", type=float, default=20.0, help="Fast chunk request rate in Hz (default: 20.0)")
     parser.add_argument("--deadline-ms", type=float, default=25.0, help="Fast batching deadline in ms (default: 25.0)")
     parser.add_argument("--precision", choices=["auto", "bf16", "fp8"], default="auto", help="Fast head precision")
-    parser.add_argument("--embodiment-tag", type=str, default=None, help="Optional GR00T embodiment tag")
+    parser.add_argument(
+        "--embodiment-tag",
+        type=str,
+        default=None,
+        help="Optional embodiment or dataset tag for multi-embodiment checkpoints",
+    )
     parser.add_argument("--embodiment-id", type=int, default=None, help="Optional explicit embodiment projector ID")
     parser.add_argument("--slow-devices", type=str, default=None, help="Comma-separated Slow GPU IDs (e.g. '0')")
     parser.add_argument("--fast-devices", type=str, default=None, help="Comma-separated Fast GPU IDs (e.g. '1,2,3')")

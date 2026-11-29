@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import contextlib
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 import threading
-from typing import Any, Callable, ContextManager, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, ContextManager, Dict, List, Optional, Sequence, Set, Tuple, Type, Union
 import weakref
 
 import torch
@@ -325,6 +325,85 @@ class FastHead(nn.Module):
 
 
 @dataclass
+class ProcessedObservation:
+    """Normalized model inputs and opaque postprocessing context extracted from a raw observation."""
+
+    slow_obs: Optional[torch.Tensor] = None
+    norm_state: Optional[torch.Tensor] = None
+    fast_obs: Optional[torch.Tensor] = None
+    prompt: Optional[str] = None
+    context: Dict[str, Any] = field(default_factory=dict)
+
+
+class PolicyProcessor:
+    """Model-specific observation preprocessor, state/action normalizer, and checkpoint validator."""
+
+    discrete_state_input: bool = False
+    slow_state_input: bool = False
+    out_action_dim: Optional[int] = None
+    default_action_horizon: Optional[int] = None
+    max_action_horizon: Optional[int] = None
+    embodiment_tag: Optional[str] = None
+    expected_num_cameras: Optional[int] = None
+    camera_keys: Tuple[str, ...] = ()
+    action_gripper_range: Optional[Tuple[float, float]] = None
+    supports_stepwise_postprocess: bool = True
+
+    @classmethod
+    def validate_checkpoint_dir(cls, config: Dict[str, Any], ckpt_dir: Path) -> bool:
+        """Returns True if all auxiliary processor/statistics files required by ``config`` are present."""
+        return True
+
+    @classmethod
+    def from_checkpoint(
+        cls,
+        config: Dict[str, Any],
+        ckpt_dir: Path,
+        *,
+        discrete_state_override: Optional[bool] = None,
+        embodiment_tag: Optional[str] = None,
+    ) -> "PolicyProcessor":
+        if discrete_state_override is not None or embodiment_tag is not None:
+            raise TypeError(
+                f"{cls.__name__}.from_checkpoint() does not accept discrete_state_override or embodiment_tag"
+            )
+        return cls()
+
+    def model_init_kwargs(self) -> Dict[str, Any]:
+        """Returns resolved model kwargs (such as ``embodiment_tag``) to forward into ``Engine`` / ``ModelRegistry``."""
+        return {}
+
+    def prompt_capacity_for(self, instruction: str) -> int:
+        """Returns static padded prompt token capacity required to encode ``instruction`` without truncation."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement prompt_capacity_for()")
+
+    def preprocess_observation(
+        self,
+        obs: Dict[str, Any],
+        *,
+        slow_obs_shape: Tuple[int, ...],
+        fast_obs_shape: Tuple[int, ...] = (),
+        fast_obs_is_noise: bool = True,
+    ) -> ProcessedObservation:
+        raise NotImplementedError(f"{type(self).__name__} does not implement preprocess_observation()")
+
+    def postprocess_actions(
+        self,
+        chunk: torch.Tensor,
+        *,
+        horizon: Optional[int] = None,
+        context: Optional[Dict[str, Any]] = None,
+    ) -> torch.Tensor:
+        out = chunk.detach().cpu().float()
+        eff_h = horizon if horizon is not None else self.default_action_horizon
+        if eff_h is not None:
+            out = out[:eff_h]
+        if self.out_action_dim is not None:
+            out = out[:, : self.out_action_dim]
+        return out
+
+
+@dataclass
 class DualSystemDeployment:
     """Device-placed Slow stages and Fast shards ready for Engine compilation."""
 
@@ -343,6 +422,8 @@ class DualSystemDeployment:
 
 
 BuilderFn = Callable[..., DualSystemDeployment]
+CheckpointDetectFn = Callable[[Path], bool]
+CheckpointConvertFn = Callable[[Path, Path], Path]
 
 
 def deploy_modules(
@@ -406,13 +487,29 @@ def deploy_modules(
 
 
 class ModelRegistry:
-    """Architecture registry mapping checkpoint model_type / architectures to DuoRT builders."""
+    """Architecture registry mapping checkpoint model_type / architectures to DuoRT builders and processors."""
 
     _builders: Dict[str, BuilderFn] = {}
+    _processors: Dict[str, Type[PolicyProcessor]] = {}
+    _converters: List[Tuple[CheckpointDetectFn, CheckpointConvertFn, Tuple[str, ...]]] = []
+    _builtins_loaded: bool = False
 
     @classmethod
-    def register(cls, *names: str) -> Callable[[BuilderFn], BuilderFn]:
-        """Registers a builder ``fn(config, checkpoint_dir, *, slow_devices, fast_devices, fast_precision, prompt, **kwargs) -> DualSystemDeployment``."""
+    def _ensure_builtin_models_loaded(cls) -> None:
+        if cls._builtins_loaded:
+            return
+        cls._builtins_loaded = True
+        from . import gr00t as _gr00t  # noqa: F401
+        from . import pi05 as _pi05  # noqa: F401
+        from . import smolvla as _smolvla  # noqa: F401
+
+    @classmethod
+    def register(
+        cls,
+        *names: str,
+        processor: Optional[Type[PolicyProcessor]] = None,
+    ) -> Callable[[BuilderFn], BuilderFn]:
+        """Registers a model builder (and optional ``PolicyProcessor`` subclass) under ``names``."""
         if not names:
             raise ValueError("ModelRegistry.register requires at least one architecture name")
 
@@ -420,12 +517,50 @@ class ModelRegistry:
             for name in names:
                 cls._builders[name] = fn
                 cls._builders[name.lower()] = fn
+                if processor is not None:
+                    cls._processors[name] = processor
+                    cls._processors[name.lower()] = processor
             return fn
 
         return decorator
 
     @classmethod
+    def register_checkpoint_converter(
+        cls,
+        detect_fn: CheckpointDetectFn,
+        convert_fn: CheckpointConvertFn,
+        *,
+        root_dir_hints: Sequence[str] = (),
+    ) -> None:
+        """Registers an external checkpoint format detector and safetensors converter (e.g. JAX/Orbax)."""
+        entry = (detect_fn, convert_fn, tuple(str(d) for d in root_dir_hints))
+        if all(existing[0] is not detect_fn for existing in cls._converters):
+            cls._converters.append(entry)
+
+    @classmethod
+    def converter_root_dirs(cls) -> Set[str]:
+        cls._ensure_builtin_models_loaded()
+        out: Set[str] = set()
+        for _, _, hints in cls._converters:
+            out.update(hints)
+        return out
+
+    @classmethod
+    def is_convertible_checkpoint_dir(cls, path: Path) -> bool:
+        cls._ensure_builtin_models_loaded()
+        return any(detect_fn(path) for detect_fn, _, _ in cls._converters)
+
+    @classmethod
+    def convert_checkpoint_dir(cls, path: Path, cache_root: Path) -> Optional[Path]:
+        cls._ensure_builtin_models_loaded()
+        for detect_fn, convert_fn, _ in cls._converters:
+            if detect_fn(path):
+                return convert_fn(path, cache_root)
+        return None
+
+    @classmethod
     def list_models(cls) -> List[str]:
+        cls._ensure_builtin_models_loaded()
         seen: Dict[BuilderFn, str] = {}
         for k, fn in cls._builders.items():
             if fn not in seen:
@@ -433,7 +568,7 @@ class ModelRegistry:
         return sorted(seen.values())
 
     @classmethod
-    def resolve(cls, config: Dict[str, Any]) -> BuilderFn:
+    def _candidate_keys(cls, config: Dict[str, Any]) -> List[str]:
         candidates: List[str] = []
         for key in ("type", "model_type"):
             val = config.get(key)
@@ -444,7 +579,12 @@ class ModelRegistry:
             for a in archs:
                 if isinstance(a, str) and a:
                     candidates.append(a)
+        return candidates
 
+    @classmethod
+    def resolve(cls, config: Dict[str, Any]) -> BuilderFn:
+        cls._ensure_builtin_models_loaded()
+        candidates = cls._candidate_keys(config)
         for cand in candidates:
             fn = cls._builders.get(cand) or cls._builders.get(cand.lower())
             if fn is not None:
@@ -453,6 +593,56 @@ class ModelRegistry:
         raise ValueError(
             f"Unsupported dual-system architecture in config.json (candidates={candidates}). "
             f"Registered architectures: {cls.list_models()}"
+        )
+
+    @classmethod
+    def resolve_processor_cls(cls, config: Dict[str, Any]) -> Optional[Type[PolicyProcessor]]:
+        cls._ensure_builtin_models_loaded()
+        for cand in cls._candidate_keys(config):
+            proc_cls = cls._processors.get(cand) or cls._processors.get(cand.lower())
+            if proc_cls is not None:
+                return proc_cls
+        return None
+
+    @classmethod
+    def validate_checkpoint_dir(cls, config: Dict[str, Any], ckpt_dir: Path) -> bool:
+        proc_cls = cls.resolve_processor_cls(config)
+        if proc_cls is None:
+            return True
+        return bool(proc_cls.validate_checkpoint_dir(config, ckpt_dir))
+
+    @classmethod
+    def build_processor(
+        cls,
+        model_id_or_path: Union[str, Path],
+        *,
+        config: Optional[Dict[str, Any]] = None,
+        discrete_state_override: Optional[bool] = None,
+        embodiment_tag: Optional[str] = None,
+    ) -> PolicyProcessor:
+        cls._ensure_builtin_models_loaded()
+        from .hub import resolve_checkpoint
+        from .processing import IdentityPolicyProcessor
+
+        cand_dir = Path(model_id_or_path).expanduser()
+        if config is not None and cand_dir.is_dir():
+            cfg, ckpt_dir = config, cand_dir
+        else:
+            cfg, ckpt_dir = resolve_checkpoint(model_id_or_path)
+        proc_cls = cls.resolve_processor_cls(cfg)
+        if proc_cls is None:
+            cls.resolve(cfg)
+            return IdentityPolicyProcessor.from_checkpoint(
+                cfg,
+                ckpt_dir,
+                discrete_state_override=discrete_state_override,
+                embodiment_tag=embodiment_tag,
+            )
+        return proc_cls.from_checkpoint(
+            cfg,
+            ckpt_dir,
+            discrete_state_override=discrete_state_override,
+            embodiment_tag=embodiment_tag,
         )
 
     @classmethod
@@ -467,12 +657,8 @@ class ModelRegistry:
         **model_kwargs: Any,
     ) -> DualSystemDeployment:
         validate_fast_precision(fast_precision)
+        cls._ensure_builtin_models_loaded()
         from .hub import resolve_checkpoint
-
-        # Ensure built-in model implementations are imported and registered
-        from . import gr00t as _gr00t  # noqa: F401
-        from . import pi05 as _pi05  # noqa: F401
-        from . import smolvla as _smolvla  # noqa: F401
 
         config, ckpt_dir = resolve_checkpoint(model_id_or_path)
         builder = cls.resolve(config)

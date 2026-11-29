@@ -32,27 +32,9 @@ def _hf_headers() -> Dict[str, str]:
     return headers
 
 
-def is_gr00t_n17_config(d: Dict[str, Any]) -> bool:
-    mt = str(d.get("model_type", "")).lower()
-    if "n1d7" in mt or "n1_7" in mt or "n1.7" in mt:
-        return True
-    archs = d.get("architectures")
-    if isinstance(archs, list) and any("n1d7" in str(a).lower() or "n1_7" in str(a).lower() for a in archs):
-        return True
-    mname = str(d.get("model_name", ""))
-    return "Cosmos-Reason2" in mname or "Qwen3-VL" in mname
-
-
-def resolve_gr00t_processor_dir(ckpt_dir: Path) -> Path:
-    if (ckpt_dir / "processor_config.json").is_file() or (ckpt_dir / "statistics.json").is_file():
-        return ckpt_dir
-    proc_sub = ckpt_dir / "processor"
-    if proc_sub.is_dir():
-        return proc_sub
-    return ckpt_dir
-
-
 def _is_complete_safetensors_dir(path: Path) -> bool:
+    from .base import ModelRegistry
+
     cfg_p = path / "config.json"
     if not cfg_p.is_file():
         return False
@@ -75,23 +57,7 @@ def _is_complete_safetensors_dir(path: Path) -> bool:
     elif not (path / "model.safetensors").is_file():
         return False
 
-    if is_gr00t_n17_config(cfg):
-        proc_dir = resolve_gr00t_processor_dir(path)
-        if not all((proc_dir / f).is_file() for f in ("processor_config.json", "statistics.json")):
-            return False
-
-    for proc_name in ("policy_preprocessor.json", "policy_postprocessor.json"):
-        proc_p = path / proc_name
-        if proc_p.is_file():
-            try:
-                steps = json.loads(proc_p.read_text(encoding="utf-8")).get("steps", [])
-            except Exception:
-                return False
-            for step in steps:
-                if isinstance(step, dict) and step.get("state_file"):
-                    if not (path / str(step["state_file"])).is_file():
-                        return False
-    return True
+    return ModelRegistry.validate_checkpoint_dir(cfg, path)
 
 
 def download_hf_file(repo_id: str, filename: str, *, revision: str = "main") -> Path:
@@ -177,14 +143,14 @@ def _is_training_artifact(rel_path: str) -> bool:
 
 
 def _download_hf_prefix(repo_id: str, prefix: str = "", *, revision: str = "main") -> Path:
-    from .orbax import is_orbax_checkpoint_dir
+    from .base import ModelRegistry
 
     clean_prefix = prefix.strip("/")
     local_dir = _cache_root() / repo_id.replace("/", "--") / revision
     if clean_prefix:
         local_dir = local_dir / clean_prefix
     if (local_dir / ".duort_complete").is_file() and (
-        _is_complete_safetensors_dir(local_dir) or is_orbax_checkpoint_dir(local_dir)
+        _is_complete_safetensors_dir(local_dir) or ModelRegistry.is_convertible_checkpoint_dir(local_dir)
     ):
         return local_dir
 
@@ -210,7 +176,7 @@ def _download_hf_prefix(repo_id: str, prefix: str = "", *, revision: str = "main
 
         if snap_local is not None:
             cand_sub = snap_local / clean_prefix if clean_prefix else snap_local
-            if _is_complete_safetensors_dir(cand_sub) or is_orbax_checkpoint_dir(cand_sub):
+            if _is_complete_safetensors_dir(cand_sub) or ModelRegistry.is_convertible_checkpoint_dir(cand_sub):
                 return cand_sub
 
         snap_root = Path(
@@ -234,20 +200,29 @@ def _download_hf_prefix(repo_id: str, prefix: str = "", *, revision: str = "main
     return local_dir
 
 
+def _load_or_convert_dir(cand: Path) -> Optional[Tuple[Dict[str, Any], Path]]:
+    from .base import ModelRegistry
+
+    cfg_path = cand / "config.json"
+    if cfg_path.is_file():
+        return json.loads(cfg_path.read_text(encoding="utf-8")), cand
+    conv_dir = ModelRegistry.convert_checkpoint_dir(cand, _cache_root())
+    if conv_dir is not None:
+        return json.loads((conv_dir / "config.json").read_text(encoding="utf-8")), conv_dir
+    return None
+
+
 def resolve_checkpoint(model_id_or_path: Union[str, Path]) -> Tuple[Dict[str, Any], Path]:
-    """Resolves a local directory, Hugging Face repo ID, or ``repo_id:subpath`` (safetensors or Orbax) to ``(config_dict, checkpoint_dir)``."""
-    from .orbax import convert_orbax_pi05_checkpoint, is_orbax_checkpoint_dir
+    """Resolves a local directory, Hugging Face repo ID, or ``repo_id:subpath`` to ``(config_dict, checkpoint_dir)``."""
+    from .base import ModelRegistry
 
     raw_spec = str(model_id_or_path)
     cand = Path(raw_spec).expanduser()
     if cand.is_dir():
-        cfg_path = cand / "config.json"
-        if cfg_path.is_file():
-            return json.loads(cfg_path.read_text(encoding="utf-8")), cand
-        if is_orbax_checkpoint_dir(cand):
-            conv_dir = convert_orbax_pi05_checkpoint(cand, _cache_root())
-            return json.loads((conv_dir / "config.json").read_text(encoding="utf-8")), conv_dir
-        raise FileNotFoundError(f"Missing config.json (and no Orbax params/_METADATA) in directory: {cand}")
+        resolved = _load_or_convert_dir(cand)
+        if resolved is not None:
+            return resolved
+        raise FileNotFoundError(f"Missing config.json (and no registered external checkpoint format) in directory: {cand}")
 
     if ":" in raw_spec and not Path(raw_spec).drive:
         repo_id, subpath = raw_spec.split(":", 1)
@@ -256,12 +231,9 @@ def resolve_checkpoint(model_id_or_path: Union[str, Path]) -> Tuple[Dict[str, An
         if not repo_id or not subpath:
             raise ValueError(f"Expected non-empty 'repo_id:subpath', got {raw_spec!r}")
         sub_dir = _download_hf_prefix(repo_id, subpath)
-        cfg_path = sub_dir / "config.json"
-        if cfg_path.is_file():
-            return json.loads(cfg_path.read_text(encoding="utf-8")), sub_dir
-        if is_orbax_checkpoint_dir(sub_dir):
-            conv_dir = convert_orbax_pi05_checkpoint(sub_dir, _cache_root())
-            return json.loads((conv_dir / "config.json").read_text(encoding="utf-8")), conv_dir
+        resolved = _load_or_convert_dir(sub_dir)
+        if resolved is not None:
+            return resolved
         raise FileNotFoundError(f"Unsupported checkpoint layout in {repo_id}:{subpath} ({sub_dir})")
 
     repo_id = raw_spec
@@ -269,15 +241,15 @@ def resolve_checkpoint(model_id_or_path: Union[str, Path]) -> Tuple[Dict[str, An
     if (local_cached / ".duort_complete").is_file():
         if _is_complete_safetensors_dir(local_cached):
             return json.loads((local_cached / "config.json").read_text(encoding="utf-8")), local_cached
-        if is_orbax_checkpoint_dir(local_cached):
-            conv_dir = convert_orbax_pi05_checkpoint(local_cached, _cache_root())
+        conv_dir = ModelRegistry.convert_checkpoint_dir(local_cached, _cache_root())
+        if conv_dir is not None:
             return json.loads((conv_dir / "config.json").read_text(encoding="utf-8")), conv_dir
 
     if importlib.util.find_spec("huggingface_hub") is not None:
         from huggingface_hub import snapshot_download
         from huggingface_hub.errors import LocalEntryNotFoundError
 
-        root_patterns = ["*.json", "*.safetensors", "*.txt", "*.model", "processor/*.json"]
+        root_patterns = ["*.json", "*.safetensors", "*.txt", "*.model", "*/*.json"]
         ignore = list(_HF_TRAINING_IGNORE_PATTERNS)
         snap_local: Optional[Path] = None
         try:
@@ -295,8 +267,8 @@ def resolve_checkpoint(model_id_or_path: Union[str, Path]) -> Tuple[Dict[str, An
         if snap_local is not None:
             if _is_complete_safetensors_dir(snap_local):
                 return json.loads((snap_local / "config.json").read_text(encoding="utf-8")), snap_local
-            if is_orbax_checkpoint_dir(snap_local):
-                conv_dir = convert_orbax_pi05_checkpoint(snap_local, _cache_root())
+            conv_dir = ModelRegistry.convert_checkpoint_dir(snap_local, _cache_root())
+            if conv_dir is not None:
                 return json.loads((conv_dir / "config.json").read_text(encoding="utf-8")), conv_dir
 
         snap_dir = Path(snapshot_download(repo_id=repo_id, allow_patterns=root_patterns, ignore_patterns=ignore))
@@ -304,34 +276,40 @@ def resolve_checkpoint(model_id_or_path: Union[str, Path]) -> Tuple[Dict[str, An
             return json.loads((snap_dir / "config.json").read_text(encoding="utf-8")), snap_dir
         if (snap_dir / "config.json").is_file():
             raise FileNotFoundError(f"Incomplete safetensors checkpoint metadata in snapshot: {snap_dir}")
-        orbax_dir = _download_hf_prefix(repo_id)
-        if is_orbax_checkpoint_dir(orbax_dir):
-            conv_dir = convert_orbax_pi05_checkpoint(orbax_dir, _cache_root())
+        full_dir = _download_hf_prefix(repo_id)
+        conv_dir = ModelRegistry.convert_checkpoint_dir(full_dir, _cache_root())
+        if conv_dir is not None:
             return json.loads((conv_dir / "config.json").read_text(encoding="utf-8")), conv_dir
-        raise FileNotFoundError(f"Missing config.json (and no Orbax params/_METADATA) in snapshot: {snap_dir}")
+        raise FileNotFoundError(f"Missing config.json in snapshot: {snap_dir}")
 
-    allowed_exts = (".json", ".safetensors", ".txt", ".model")
+    root_exts = (".json", ".safetensors", ".txt", ".model")
     root_files, root_dirs = _list_hf_tree(repo_id, recursive=False)
     if "config.json" in root_files:
         for rel_file in root_files:
-            if "/" not in rel_file and rel_file.endswith(allowed_exts):
+            if "/" not in rel_file and rel_file.endswith(root_exts):
                 download_hf_file(repo_id, rel_file)
-        if "processor" in root_dirs:
-            proc_files, _ = _list_hf_tree(repo_id, prefix="processor", recursive=False)
-            for rel_file in proc_files:
+        conv_roots = ModelRegistry.converter_root_dirs()
+        for sub_d in root_dirs:
+            d_name = sub_d.rsplit("/", 1)[-1]
+            if d_name.startswith(".") or d_name in conv_roots or _is_training_artifact(sub_d):
+                continue
+            sub_files, _ = _list_hf_tree(repo_id, prefix=sub_d, recursive=False)
+            for rel_file in sub_files:
                 if rel_file.endswith(".json"):
                     download_hf_file(repo_id, rel_file)
         local_cached.mkdir(parents=True, exist_ok=True)
+        if not _is_complete_safetensors_dir(local_cached):
+            raise FileNotFoundError(f"Incomplete safetensors checkpoint metadata in {local_cached}")
         (local_cached / ".duort_complete").touch()
         return json.loads((local_cached / "config.json").read_text(encoding="utf-8")), local_cached
 
-    if "params" in root_dirs:
-        orbax_dir = _download_hf_prefix(repo_id)
-        if is_orbax_checkpoint_dir(orbax_dir):
-            conv_dir = convert_orbax_pi05_checkpoint(orbax_dir, _cache_root())
+    if any(d.rsplit("/", 1)[-1] in ModelRegistry.converter_root_dirs() for d in root_dirs):
+        full_dir = _download_hf_prefix(repo_id)
+        conv_dir = ModelRegistry.convert_checkpoint_dir(full_dir, _cache_root())
+        if conv_dir is not None:
             return json.loads((conv_dir / "config.json").read_text(encoding="utf-8")), conv_dir
 
-    raise FileNotFoundError(f"Missing config.json (and no Orbax params/_METADATA) in Hugging Face repo '{repo_id}'")
+    raise FileNotFoundError(f"Missing config.json in Hugging Face repo '{repo_id}'")
 
 
 def load_hf_tokenizer(repo_or_path: Union[str, Path], *, checkpoint_dir: Optional[Path] = None):

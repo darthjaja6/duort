@@ -240,7 +240,7 @@ __global__ void commit_chunks_kernel(
             was_valid
                 ? eval_chunk_action(act_ptr, H, A, a, t_h, old_origin_ns, step_dt_ns, interpolate)
                 : act_ptr[a];
-      } else if (t_h < t_commit_ns + eff_span_ns) {
+      } else if (interpolate && t_h < t_commit_ns + eff_span_ns) {
         float old_v =
             was_valid
                 ? eval_chunk_action(act_ptr, H, A, a, t_h, old_origin_ns, step_dt_ns, interpolate)

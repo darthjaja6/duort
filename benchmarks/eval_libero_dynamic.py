@@ -33,8 +33,6 @@ import torch
 import yaml
 
 torch.set_num_threads(2)
-import torch.nn.functional as F
-from safetensors.torch import load_file
 
 from inspect_robots.embodiment import (
     PRIVILEGED_SUCCESS,
@@ -56,9 +54,14 @@ from benchmarks.baselines import (
     PyTorchDualStreamBaseline,
 )
 from duort import Engine
-from duort.models.base import ModelRegistry, SlowBackbone
-from duort.models.hub import load_hf_tokenizer, resolve_checkpoint
-from duort.models.pi05 import discretize_pi05_state, encode_pi05_prompt_ids
+from duort.models.base import (
+    ModelRegistry,
+    PolicyProcessor,
+    ProcessedObservation,
+    SlowBackbone,
+    validate_fast_precision,
+)
+from duort.models.hub import resolve_checkpoint
 
 legacy: Any = None
 get_libero_path: Any = None
@@ -166,28 +169,6 @@ def _format_dynamic_bench_desc(n_tasks: int, n_families: int, speeds_mps: Sequen
     return f"LIBERO-Dynamic ({n_tasks} tasks x {n_families} motion families x {spd_str} m/s @ 20 Hz real-time)"
 
 
-def load_mean_std_stats(
-    ckpt_dir: pathlib.Path,
-    preproc_fname: str,
-    postproc_fname: str,
-) -> Dict[str, torch.Tensor]:
-    pre = load_file(str(ckpt_dir / preproc_fname), device="cpu")
-    post = load_file(str(ckpt_dir / postproc_fname), device="cpu")
-    return {
-        "state_mean": pre["observation.state.mean"].float()[:8],
-        "state_std": pre["observation.state.std"].float()[:8],
-        "action_mean": post["action.mean"].float()[:7],
-        "action_std": post["action.std"].float()[:7],
-    }
-
-
-def resize_square_rgb(img_hwc_uint8: np.ndarray, target_hw: int) -> torch.Tensor:
-    t = torch.from_numpy(np.ascontiguousarray(img_hwc_uint8)).permute(2, 0, 1).unsqueeze(0).float()
-    if t.shape[-2] != target_hw or t.shape[-1] != target_hw:
-        t = F.interpolate(t, size=(target_hw, target_hw), mode="bilinear", align_corners=False, antialias=True)
-    return t.squeeze(0).round().clamp(0.0, 255.0).to(torch.uint8).contiguous()
-
-
 def quat2axisangle_np(quat: np.ndarray) -> np.ndarray:
     q = np.asarray(quat, dtype=np.float64).copy()
     q[3] = np.clip(q[3], -1.0, 1.0)
@@ -244,7 +225,6 @@ class LiberoRealtimeEmbodiment(EmbodimentBase):
             control_hz=self._control_hz,
             is_simulated=True,
             capabilities=frozenset({RESETTABLE, PRIVILEGED_SUCCESS, SELF_PACED}),
-            morphology="franka-panda-7dof",
         )
         self._ep: Optional[RealtimeEpisode] = None
         self._env: Optional[OffScreenRenderEnv] = None
@@ -403,8 +383,7 @@ class LiberoRealtimeEmbodiment(EmbodimentBase):
                 camera_widths=256,
                 control_freq=int(dyn_args.control_freq),
             )
-            eff_seed = int(dyn_args.seed if seed is None else seed)
-            env.seed(eff_seed)
+            env.seed(int(dyn_args.seed))
             init_idx = int(dyn_args.init_state_id) % len(init_states)
             raw_obs, *_ = ep._setup_world(env, init_states[init_idx])
             self._ep = ep
@@ -431,8 +410,7 @@ class LiberoRealtimeEmbodiment(EmbodimentBase):
                 camera_widths=256,
                 control_freq=int(self._default_dyn_args.control_freq),
             )
-            eff_seed = int(0 if seed is None else seed)
-            env.seed(eff_seed)
+            env.seed(0)
             env.reset()
             raw_obs = env.set_init_state(init_states[init_idx_raw % len(init_states)])
             open_grip = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0]
@@ -534,103 +512,124 @@ class LiberoRealtimeEmbodiment(EmbodimentBase):
 
 
 class ModelPreprocHelper:
-    """Shared camera/state normalization and action unnormalization for Pi0.5."""
+    """Model-agnostic LIBERO observation/action adapter backed by ModelRegistry.build_processor."""
 
     def __init__(
         self,
         ckpt_dir: pathlib.Path,
         cfg_dict: Optional[Dict[str, Any]] = None,
+        *,
+        embodiment_tag: Optional[str] = None,
+        duort_precision: str = "bf16",
     ) -> None:
+        validate_fast_precision(duort_precision)
         self.ckpt_dir = ckpt_dir
+        self.duort_precision = duort_precision
         cfg = cfg_dict if cfg_dict is not None else json.loads((ckpt_dir / "config.json").read_text(encoding="utf-8"))
-        if str(cfg.get("type", "pi05")) != "pi05":
-            raise ValueError(f"ModelPreprocHelper requires a pi05 checkpoint, got type={cfg.get('type')!r}")
-        img_res = cfg.get("image_resolution", [224, 224])
-        self.img_size = int(img_res[0]) if isinstance(img_res, (list, tuple)) and img_res else 224
-        # OpenPI's pi05_libero (Pi0Config(pi05=True, discrete_state_input=False)) is vision-language-only
-        # (no continuous state_proj and state=None in TokenizePrompt); LeRobot pi0.5 sets discrete_state_input=True.
-        self.discrete_state_input: bool = bool(cfg.get("discrete_state_input", True))
-        norm_map = cfg.get("normalization_mapping", {})
-        self.use_quantiles: bool = isinstance(norm_map, dict) and norm_map.get("ACTION") == "QUANTILES"
-        if self.use_quantiles:
-            raw_ns = json.loads((ckpt_dir / "norm_stats.json").read_text(encoding="utf-8"))
-            ns = raw_ns.get("norm_stats", raw_ns)
-            st_q01 = torch.tensor(ns["state"]["q01"], dtype=torch.float32)
-            st_q99 = torch.tensor(ns["state"]["q99"], dtype=torch.float32)
-            ac_q01 = torch.tensor(ns["actions"]["q01"], dtype=torch.float32)
-            ac_q99 = torch.tensor(ns["actions"]["q99"], dtype=torch.float32)
-            if st_q01.numel() < 8 or st_q99.numel() < 8:
-                raise ValueError(f"Expected >=8 state quantile entries, got {st_q01.numel()}/{st_q99.numel()}")
-            if ac_q01.numel() < 7 or ac_q99.numel() < 7:
-                raise ValueError(f"Expected >=7 action quantile entries, got {ac_q01.numel()}/{ac_q99.numel()}")
-            self._st_q01 = st_q01[:8]
-            self._st_q99 = st_q99[:8]
-            self._ac_q01 = ac_q01[:7]
-            self._ac_q99 = ac_q99[:7]
-            self.stats = {}
-        else:
-            self.stats = load_mean_std_stats(
-                ckpt_dir,
-                "policy_preprocessor_step_2_normalizer_processor.safetensors",
-                "policy_postprocessor_step_0_unnormalizer_processor.safetensors",
+        self.processor: PolicyProcessor = ModelRegistry.build_processor(
+            ckpt_dir,
+            config=cfg,
+            embodiment_tag=embodiment_tag,
+        )
+        if (self.processor.expected_num_cameras is not None and self.processor.expected_num_cameras != 2) or (
+            self.processor.camera_keys and len(self.processor.camera_keys) != 2
+        ):
+            raise ValueError(
+                f"LIBERO benchmark requires a 2-camera single-frame policy (agentview + wrist), "
+                f"got expected_num_cameras={self.processor.expected_num_cameras}, "
+                f"camera_keys={self.processor.camera_keys}"
             )
-        self.tok = load_hf_tokenizer("mlx-community/paligemma-3b-mix-224-8bit", checkpoint_dir=ckpt_dir)
+        if not self.processor.supports_stepwise_postprocess:
+            raise ValueError(
+                "LIBERO real-time benchmark requires stateless per-step action unnormalization "
+                "(supports_stepwise_postprocess=True); relative or horizon-indexed action stats are unsupported"
+            )
+        self._rlds_gripper = self.processor.action_gripper_range == (0.0, 1.0)
+        self.slow_state_input = bool(self.processor.slow_state_input)
+
+    def valid_horizon(self, model_chunk_size: int) -> int:
+        if self.processor.default_action_horizon is not None:
+            return min(int(model_chunk_size), int(self.processor.default_action_horizon))
+        return int(model_chunk_size)
+
+    def model_kwargs(self, prompt_len: int) -> Dict[str, Any]:
+        kw: Dict[str, Any] = {"prompt_len": prompt_len, **self.processor.model_init_kwargs()}
+        if self.processor.default_action_horizon is not None:
+            kw["chunk_size"] = int(self.processor.default_action_horizon)
+        return kw
+
+    def make_bg_fast_obs(self, num_streams: int, fast_obs_shape: Tuple[int, ...], device: torch.device) -> torch.Tensor:
+        buf = torch.zeros((num_streams, *fast_obs_shape), dtype=torch.bfloat16, device=device)
+        if buf.ndim == 2 and buf.size(1) >= 8:
+            base = torch.linspace(-0.4, 0.4, 8, dtype=torch.bfloat16, device=device)
+            for s in range(1, num_streams):
+                buf[s, :8] = (base + 0.05 * float(s)).clamp(-1.0, 1.0)
+        return buf
 
     def prompt_len_for(self, instruction: str) -> int:
-        cleaned = instruction.strip().replace("_", " ").replace("\n", " ")
-        if self.discrete_state_input:
-            # Use 3-digit bins ('255') across all 32 state slots so runtime token length never exceeds prompt_len
-            worst_norm_st = torch.full((32,), 2.0, dtype=torch.float32)
-            p = f"Task: {cleaned}, State: {discretize_pi05_state(worst_norm_st, 32)};\nAction: "
-        else:
-            p = f"{cleaned}\n"
-        raw_len = len(encode_pi05_prompt_ids(self.tok, p)) + 8
-        return ((raw_len + 7) // 8) * 8
+        return self.processor.prompt_capacity_for(instruction)
 
-    def prepare_inputs(self, obs: Observation) -> Tuple[torch.Tensor, torch.Tensor, str]:
-        c1 = resize_square_rgb(obs.images["agentview"], self.img_size)
-        c2 = resize_square_rgb(obs.images["wrist"], self.img_size)
-        cams = torch.stack([c1, c2], dim=0)
-        st = torch.from_numpy(np.asarray(obs.state["eef_state"], dtype=np.float32))
-        if self.use_quantiles:
-            norm_st = (st - self._st_q01) / (self._st_q99 - self._st_q01 + 1e-6) * 2.0 - 1.0
-        else:
-            norm_st = (st - self.stats["state_mean"]) / (self.stats["state_std"] + 1e-8)
-        return cams, norm_st, str(obs.instruction or "")
+    def prepare_inputs(
+        self,
+        obs: Observation,
+        *,
+        slow_obs_shape: Tuple[int, ...],
+        fast_obs_shape: Tuple[int, ...],
+        fast_obs_is_noise: bool,
+    ) -> ProcessedObservation:
+        proc = self.processor.preprocess_observation(
+            {
+                "observation/image": obs.images["agentview"],
+                "observation/wrist_image": obs.images["wrist"],
+                "state": obs.state["eef_state"],
+                "prompt": str(obs.instruction or ""),
+            },
+            slow_obs_shape=slow_obs_shape,
+            fast_obs_shape=fast_obs_shape,
+            fast_obs_is_noise=fast_obs_is_noise,
+        )
+        if proc.slow_obs is None:
+            raise RuntimeError(f"Processor failed to extract camera tensor for slow_obs_shape={slow_obs_shape}")
+        return proc
 
     def update_slow_stage(
         self,
         slow_stage: Any,
         instruction: str,
-        norm_st: torch.Tensor,
+        norm_st: Optional[torch.Tensor],
         *,
         stream_id: Optional[int] = None,
     ) -> None:
-        slow_stage.set_prompt(
-            instruction,
-            state=(norm_st if self.discrete_state_input else None),
-            stream_id=stream_id,
-        )
+        if self.slow_state_input and norm_st is not None:
+            slow_stage.set_prompt(instruction, state=norm_st, stream_id=stream_id)
+        else:
+            slow_stage.set_prompt(instruction, stream_id=stream_id)
 
     def init_background_prompts(self, slow_stage: Any, num_streams: int) -> None:
         if isinstance(slow_stage, SlowBackbone):
             slow_stage.ensure_stream_capacity(num_streams)
         for s in range(num_streams):
             bg_instr = _BG_INSTRUCTIONS[s % len(_BG_INSTRUCTIONS)]
-            bg_st = torch.linspace(-0.5, 0.5, 8, dtype=torch.float32) + 0.05 * float(s)
-            slow_stage.set_prompt(
-                bg_instr,
-                state=(bg_st if self.discrete_state_input else None),
-                stream_id=s,
-            )
+            if self.slow_state_input:
+                bg_st = torch.linspace(-0.5, 0.5, 8, dtype=torch.float32) + 0.05 * float(s)
+                slow_stage.set_prompt(bg_instr, state=bg_st, stream_id=s)
+            else:
+                slow_stage.set_prompt(bg_instr, stream_id=s)
 
-    def unnormalize_action(self, norm_act: torch.Tensor) -> np.ndarray:
-        x = norm_act.detach().cpu().float()[:7]
-        if self.use_quantiles:
-            act = (x + 1.0) * 0.5 * (self._ac_q99 - self._ac_q01 + 1e-6) + self._ac_q01
-        else:
-            act = x * (self.stats["action_std"] + 1e-8) + self.stats["action_mean"]
-        return np.clip(act.numpy(), -1.0, 1.0).astype(np.float32)
+    def postprocess_chunk(
+        self,
+        chunk: torch.Tensor,
+        *,
+        horizon: int,
+        context: Optional[Dict[str, Any]] = None,
+    ) -> np.ndarray:
+        in_chunk = chunk.unsqueeze(0) if chunk.ndim == 1 else chunk
+        act_t = self.processor.postprocess_actions(in_chunk, horizon=horizon, context=context)
+        act_np = act_t[:, :7].numpy().astype(np.float32, copy=True)
+        if self._rlds_gripper:
+            # RLDS LIBERO stores gripper in [0, 1] (0=close, 1=open); robosuite expects +1=close, -1=open.
+            act_np[:, 6] = -np.sign(2.0 * act_np[:, 6] - 1.0)
+        return np.clip(act_np, -1.0, 1.0).astype(np.float32)
 
 
 class SyncChunkPolicy(PolicyBase):
@@ -654,13 +653,22 @@ class SyncChunkPolicy(PolicyBase):
             slow_devices=[[0]],
             fast_devices=[0],
             fast_precision="bf16",
-            prompt_len=prompt_len,
+            **helper.model_kwargs(prompt_len),
         )
+        if self.dep.slow_obs_shape[0] != 2:
+            raise ValueError(
+                f"LIBERO benchmark requires slow_obs_shape[0] == 2 cameras, got {self.dep.slow_obs_shape}"
+            )
         self.slow_stage = self.dep.slow_replicas[0][0]
         self.helper.init_background_prompts(self.slow_stage, self.num_streams)
         raw_fast = self.dep.fast_shards[0]
         self.fast_head = torch.compile(raw_fast, dynamic=True) if compile_fast else raw_fast
         self.dev = torch.device("cuda:0")
+        self._fast_batch_buf = (
+            None
+            if self.dep.fast_obs_is_noise
+            else self.helper.make_bg_fast_obs(self.num_streams, self.dep.fast_obs_shape, self.dev)
+        )
         tag = "compiled-sync" if compile_fast else "sync-chunk"
         self.info = PolicyInfo(
             name=f"{tag}-k{chunk_horizon}-n{num_streams}",
@@ -680,19 +688,30 @@ class SyncChunkPolicy(PolicyBase):
             w_obs = torch.zeros((B, *self.dep.slow_obs_shape), dtype=torch.bfloat16, device=self.dev)
             ctx = EagerCaptureContext(self.dep.channel, self.dev)
             self.slow_stage(w_obs, ctx)
-            ks = [ctx.kv_by_layer[i][0] for i in range(self.dep.channel.layers)]
-            vs = [ctx.kv_by_layer[i][1] for i in range(self.dep.channel.layers)]
-            noise = torch.randn((B, *self.dep.fast_obs_shape), dtype=torch.bfloat16, device=self.dev)
+            if self.dep.channel.mode == "kv":
+                ks: Optional[List[torch.Tensor]] = [ctx.kv_by_layer[i][0] for i in range(self.dep.channel.layers)]
+                vs: Optional[List[torch.Tensor]] = [ctx.kv_by_layer[i][1] for i in range(self.dep.channel.layers)]
+                full_s = int(ks[0].size(1))
+            else:
+                assert ctx.hidden is not None
+                ks, vs = None, None
+                full_s = int(ctx.hidden.size(1))
+            w_fast = (
+                torch.randn((B, *self.dep.fast_obs_shape), dtype=torch.bfloat16, device=self.dev)
+                if self.dep.fast_obs_is_noise
+                else torch.zeros((B, *self.dep.fast_obs_shape), dtype=torch.bfloat16, device=self.dev)
+            )
             pref = torch.zeros((B, 0, self.dep.action_dim), dtype=torch.bfloat16, device=self.dev)
             pref_valid = torch.zeros((B,), dtype=torch.bool, device=self.dev)
-            full_s = int(ks[0].size(1))
-            half_s = max(1, full_s // 2)
-            warmup_specs: List[List[int]] = [[full_s] * B, [half_s] * B]
-            if self.compile_fast and B > 1 and full_s > 1:
+            init_pts = [self.slow_stage.get_stream_prompt_meta(i)[0] for i in range(B)]
+            alt_s = init_pts[0] if init_pts[0] < full_s else max(2, full_s - 1)
+            warmup_specs: List[List[int]] = [[full_s] * B, [alt_s] * B]
+            if self.compile_fast and B > 1 and full_s > 2:
+                alt_s2 = init_pts[1] if init_pts[1] != alt_s and init_pts[1] < full_s else max(2, full_s - 1)
                 warmup_specs.extend(
                     [
-                        [half_s, *([full_s] * (B - 1))],
-                        [max(1, full_s - 1), *([half_s] * (B - 1))],
+                        [alt_s, *([full_s] * (B - 1))],
+                        [alt_s2, *([alt_s] * (B - 1))],
                     ]
                 )
             for cpu_sl in warmup_specs:
@@ -701,11 +720,12 @@ class SyncChunkPolicy(PolicyBase):
                     self.dep.channel,
                     batch_ks=ks,
                     batch_vs=vs,
+                    batch_hidden=ctx.hidden if self.dep.channel.mode != "kv" else None,
                     prefix_valid=pref_valid,
                     seq_lens=w_sl,
                     cpu_seq_lens=cpu_sl,
                 )
-                self.fast_head(noise, view, pref)
+                self.fast_head(w_fast, view, pref)
             torch.cuda.synchronize(self.dev)
 
     def set_reset_hook(self, hook: Optional[Callable[[], None]]) -> None:
@@ -739,9 +759,17 @@ class SyncChunkPolicy(PolicyBase):
     @torch.no_grad()
     def act(self, observation: Observation) -> ActionChunk:
         t0 = time.perf_counter()
-        cams, norm_st, instr = self.helper.prepare_inputs(observation)
-        if self._ep_step == 0 or self.helper.discrete_state_input:
-            self.helper.update_slow_stage(self.slow_stage, instr, norm_st, stream_id=0)
+        proc = self.helper.prepare_inputs(
+            observation,
+            slow_obs_shape=self.dep.slow_obs_shape,
+            fast_obs_shape=self.dep.fast_obs_shape,
+            fast_obs_is_noise=self.dep.fast_obs_is_noise,
+        )
+        assert proc.slow_obs is not None
+        cams = proc.slow_obs
+        instr = proc.prompt or ""
+        if self._ep_step == 0 or self.helper.slow_state_input:
+            self.helper.update_slow_stage(self.slow_stage, instr, proc.norm_state, stream_id=0)
         self._ep_step += 1
 
         B = self.num_streams
@@ -749,30 +777,38 @@ class SyncChunkPolicy(PolicyBase):
         ctx = EagerCaptureContext(self.dep.channel, self.dev)
         self.slow_stage(obs_b, ctx)
 
-        ks = [ctx.kv_by_layer[i][0] for i in range(self.dep.channel.layers)]
-        vs = [ctx.kv_by_layer[i][1] for i in range(self.dep.channel.layers)]
         cpu_seq_lens = [self.slow_stage.get_stream_prompt_meta(i)[0] for i in range(B)]
+        if self.dep.channel.mode == "kv":
+            ks: Optional[List[torch.Tensor]] = [ctx.kv_by_layer[i][0] for i in range(self.dep.channel.layers)]
+            vs: Optional[List[torch.Tensor]] = [ctx.kv_by_layer[i][1] for i in range(self.dep.channel.layers)]
+        else:
+            ks, vs = None, None
         view = EagerDenseStateView(
             self.dep.channel,
             batch_ks=ks,
             batch_vs=vs,
+            batch_hidden=ctx.hidden if self.dep.channel.mode != "kv" else None,
             prefix_valid=torch.zeros((B,), dtype=torch.bool, device=self.dev),
             seq_lens=ctx.seq_lens,
             cpu_seq_lens=cpu_seq_lens,
         )
-        noise = torch.randn((B, *self.dep.fast_obs_shape), dtype=torch.bfloat16, device=self.dev)
+        if self.dep.fast_obs_is_noise:
+            fast_in = torch.randn((B, *self.dep.fast_obs_shape), dtype=torch.bfloat16, device=self.dev)
+        else:
+            assert self._fast_batch_buf is not None and proc.fast_obs is not None
+            self._fast_batch_buf[0].copy_(proc.fast_obs.to(self.dev, dtype=torch.bfloat16))
+            fast_in = self._fast_batch_buf
         frozen_pref = torch.zeros((B, 0, self.dep.action_dim), dtype=torch.bfloat16, device=self.dev)
-        chunk_out = self.fast_head(noise, view, frozen_pref)
+        chunk_out = self.fast_head(fast_in, view, frozen_pref)
         torch.cuda.synchronize(self.dev)
         lat_s = time.perf_counter() - t0
         lat_ms = lat_s * 1000.0
         self.infer_latencies_ms.append(lat_ms)
         self._ep_infer_ms.append(lat_ms)
 
-        actions = [
-            Action(data=self.helper.unnormalize_action(chunk_out[0, k]))
-            for k in range(min(self.chunk_horizon, chunk_out.size(1)))
-        ]
+        n_steps = min(self.chunk_horizon, self.helper.valid_horizon(chunk_out.size(1)))
+        act_arr = self.helper.postprocess_chunk(chunk_out[0], horizon=n_steps, context=proc.context)
+        actions = [Action(data=act_arr[k]) for k in range(act_arr.shape[0])]
         return ActionChunk(actions=actions, control_hz=20.0, inference_latency_s=lat_s)
 
 
@@ -787,6 +823,7 @@ class PyTorchAsyncPolicy(PolicyBase):
         num_streams: int = 1,
         slow_every_steps: int = 2,
         fast_every_steps: int = 4,
+        anchor_to_slow_obs: Optional[bool] = None,
     ) -> None:
         self.helper = helper
         self.num_streams = num_streams
@@ -797,12 +834,21 @@ class PyTorchAsyncPolicy(PolicyBase):
             slow_devices=[[0]],
             fast_devices=[0],
             fast_precision="bf16",
-            prompt_len=prompt_len,
+            **helper.model_kwargs(prompt_len),
         )
+        if self.dep.slow_obs_shape[0] != 2:
+            raise ValueError(
+                f"LIBERO benchmark requires slow_obs_shape[0] == 2 cameras, got {self.dep.slow_obs_shape}"
+            )
         self.slow_stage = self.dep.slow_replicas[0][0]
         self.helper.init_background_prompts(self.slow_stage, self.num_streams)
         self.dev = torch.device("cuda:0")
         self._fg_stream = torch.cuda.Stream(device=self.dev)
+        eff_anchor = (
+            (bool(self.dep.fast_obs_is_noise) and not bool(self.dep.rtc_conditioning_supported))
+            if anchor_to_slow_obs is None
+            else bool(anchor_to_slow_obs)
+        )
         self.base = PyTorchDualStreamBaseline(
             self.dep.channel,
             action_dim=self.dep.action_dim,
@@ -818,7 +864,7 @@ class PyTorchAsyncPolicy(PolicyBase):
             deadline_ms=45.0,
             step_dt_ms=50.0,
             interpolate=False,
-            anchor_to_slow_obs=True,
+            anchor_to_slow_obs=eff_anchor,
         )
         self.base.start()
         with torch.cuda.device(self.dev), torch.cuda.stream(self._fg_stream):
@@ -826,6 +872,11 @@ class PyTorchAsyncPolicy(PolicyBase):
                 torch.rand(self.dep.slow_obs_shape, dtype=torch.bfloat16, device=self.dev)
                 for _ in range(max(0, self.num_streams - 1))
             ]
+            self._fast_batch_buf = (
+                None
+                if self.dep.fast_obs_is_noise
+                else self.helper.make_bg_fast_obs(self.num_streams, self.dep.fast_obs_shape, self.dev)
+            )
         self._fg_stream.synchronize()
         self._reset_hook: Optional[Callable[[], None]] = None
         self._step_idx = 0
@@ -843,6 +894,19 @@ class PyTorchAsyncPolicy(PolicyBase):
         self._ep_act_us: List[float] = []
         self._ep_underruns: int = 0
         self._ep_cold_start_s: float = 0.0
+
+    def _prepare_fast_batch(self, fast_obs: Optional[torch.Tensor]) -> torch.Tensor:
+        with torch.cuda.device(self.dev), torch.cuda.stream(self._fg_stream):
+            if self.dep.fast_obs_is_noise:
+                batch = torch.randn(
+                    (self.num_streams, *self.dep.fast_obs_shape), dtype=torch.bfloat16, device=self.dev
+                )
+            else:
+                assert self._fast_batch_buf is not None and fast_obs is not None
+                self._fast_batch_buf[0].copy_(fast_obs.to(self.dev, dtype=torch.bfloat16))
+                batch = self._fast_batch_buf.clone()
+        self._fg_stream.synchronize()
+        return batch
 
     def set_reset_hook(self, hook: Optional[Callable[[], None]]) -> None:
         self._reset_hook = hook
@@ -895,6 +959,15 @@ class PyTorchAsyncPolicy(PolicyBase):
                 self.base.fast_ttac_ms.clear()
         self.base.reset()
         self.base.start()
+        if self.num_streams > 1:
+            t_bg = self.base.now_ns()
+            for s in range(1, self.num_streams):
+                self.base.push_slow(self._bg_slow_obs[s - 1], stream_id=s, t_obs_ns=t_bg)
+            deadline = time.monotonic() + 15.0
+            while not all(self.base.state_t_obs[s] >= t_bg for s in range(1, self.num_streams)):
+                if time.monotonic() > deadline:
+                    raise TimeoutError("PyTorchAsyncPolicy timed out warming background Slow streams")
+                time.sleep(0.001)
         self._step_idx = 0
         self._ep_act_us.clear()
         self._ep_underruns = 0
@@ -904,28 +977,32 @@ class PyTorchAsyncPolicy(PolicyBase):
 
     def act(self, observation: Observation) -> ActionChunk:
         t0 = time.perf_counter()
-        cams, norm_st, instr = self.helper.prepare_inputs(observation)
+        proc = self.helper.prepare_inputs(
+            observation,
+            slow_obs_shape=self.dep.slow_obs_shape,
+            fast_obs_shape=self.dep.fast_obs_shape,
+            fast_obs_is_noise=self.dep.fast_obs_is_noise,
+        )
+        assert proc.slow_obs is not None
+        cams = proc.slow_obs
+        instr = proc.prompt or ""
 
         if self._step_idx == 0:
-            self.helper.update_slow_stage(self.base, instr, norm_st, stream_id=0)
+            self.helper.update_slow_stage(self.base, instr, proc.norm_state, stream_id=0)
             with torch.cuda.device(self.dev), torch.cuda.stream(self._fg_stream):
                 obs_bf16 = cams.to(self.dev, dtype=torch.bfloat16) / 255.0
-                noise_batch = torch.randn(
-                    (self.num_streams, *self.dep.fast_obs_shape), dtype=torch.bfloat16, device=self.dev
-                )
             self._fg_stream.synchronize()
+            fast_batch = self._prepare_fast_batch(proc.fast_obs)
 
             t_ns = self.base.now_ns()
             self.base.push_slow(obs_bf16, stream_id=0, t_obs_ns=t_ns)
-            for s in range(1, self.num_streams):
-                self.base.push_slow(self._bg_slow_obs[s - 1], stream_id=s, t_obs_ns=t_ns)
             deadline = time.monotonic() + 15.0
-            while not all(self.base.state_t_obs[s] >= t_ns for s in range(self.num_streams)):
+            while not (self.base.state_t_obs[0] >= t_ns):
                 if time.monotonic() > deadline:
                     raise TimeoutError("PyTorchAsyncPolicy timed out waiting for initial Slow state")
                 time.sleep(0.001)
 
-            t_fast_ns = self.base.push_fast_batch(noise_batch)
+            t_fast_ns = self.base.push_fast_batch(fast_batch)
             deadline = time.monotonic() + 15.0
             while True:
                 with self.base.stats_lock:
@@ -941,17 +1018,13 @@ class PyTorchAsyncPolicy(PolicyBase):
                 self.base.fast_ttac_ms.clear()
                 self.base.commit_hard_underruns = 0
             if self.fast_every_steps == 1:
-                with torch.cuda.device(self.dev), torch.cuda.stream(self._fg_stream):
-                    next_noise = torch.randn(
-                        (self.num_streams, *self.dep.fast_obs_shape), dtype=torch.bfloat16, device=self.dev
-                    )
-                self._fg_stream.synchronize()
-                self.base.push_fast_batch(next_noise)
+                self.base.push_fast_batch(self._prepare_fast_batch(proc.fast_obs))
         else:
             now_ns = self.base.now_ns()
-            if (self._step_idx + 1) % self.slow_every_steps == 0:
-                if self.helper.discrete_state_input:
-                    self.helper.update_slow_stage(self.base, instr, norm_st, stream_id=0)
+            slow_phase = (self.fast_every_steps - 2) % self.slow_every_steps
+            if self._step_idx % self.slow_every_steps == slow_phase:
+                if self.helper.slow_state_input:
+                    self.helper.update_slow_stage(self.base, instr, proc.norm_state, stream_id=0)
                 with torch.cuda.device(self.dev), torch.cuda.stream(self._fg_stream):
                     obs_bf16 = cams.to(self.dev, dtype=torch.bfloat16) / 255.0
                 self._fg_stream.synchronize()
@@ -959,12 +1032,7 @@ class PyTorchAsyncPolicy(PolicyBase):
                 for s in range(1, self.num_streams):
                     self.base.push_slow(self._bg_slow_obs[s - 1], stream_id=s, t_obs_ns=now_ns)
             if (self._step_idx + 1) % self.fast_every_steps == 0:
-                with torch.cuda.device(self.dev), torch.cuda.stream(self._fg_stream):
-                    noise_batch = torch.randn(
-                        (self.num_streams, *self.dep.fast_obs_shape), dtype=torch.bfloat16, device=self.dev
-                    )
-                self._fg_stream.synchronize()
-                self.base.push_fast_batch(noise_batch, t_obs_ns=now_ns)
+                self.base.push_fast_batch(self._prepare_fast_batch(proc.fast_obs), t_obs_ns=now_ns)
             act_t, _fa, _sa, u = self.base.sample_actions(now_ns)
             self.underruns += int(u)
             self._ep_underruns += int(u)
@@ -977,12 +1045,12 @@ class PyTorchAsyncPolicy(PolicyBase):
             self.act_latencies_us.append(us)
             self._ep_act_us.append(us)
         self._step_idx += 1
-        act = self.helper.unnormalize_action(act_t[0])
+        act = self.helper.postprocess_chunk(act_t[0], horizon=1, context=proc.context)[0]
         return ActionChunk(actions=[Action(data=act)], control_hz=20.0, inference_latency_s=lat_s)
 
 
 class DuoRTPolicy(PolicyBase):
-    """DuoRT Engine reactive policy: 1-slot Slow mailbox + lock-free paged KV + CUDA Graph Fast + RTCHorizonRing."""
+    """DuoRT Engine reactive policy: 1-slot Slow mailbox + lock-free paged state + CUDA Graph Fast + RTCHorizonRing."""
 
     def __init__(
         self,
@@ -992,13 +1060,30 @@ class DuoRTPolicy(PolicyBase):
         num_streams: int = 1,
         slow_every_steps: int = 2,
         fast_every_steps: int = 4,
+        anchor_to_slow_obs: Optional[bool] = None,
     ) -> None:
         self.helper = helper
         self.num_streams = num_streams
         self.slow_every_steps = slow_every_steps
         self.fast_every_steps = fast_every_steps
-        self.engine = Engine(
+        dep = ModelRegistry.build_for_engine(
             str(helper.ckpt_dir),
+            slow_devices=[[0]],
+            fast_devices=[0],
+            fast_precision=helper.duort_precision,
+            **helper.model_kwargs(prompt_len),
+        )
+        if dep.slow_obs_shape[0] != 2:
+            raise ValueError(
+                f"LIBERO benchmark requires slow_obs_shape[0] == 2 cameras, got {dep.slow_obs_shape}"
+            )
+        eff_anchor = (
+            (bool(dep.fast_obs_is_noise) and not bool(dep.rtc_conditioning_supported))
+            if anchor_to_slow_obs is None
+            else bool(anchor_to_slow_obs)
+        )
+        self.engine = Engine(
+            deployment=dep,
             num_streams=num_streams,
             slow_devices=[0],
             fast_devices=[0],
@@ -1008,20 +1093,25 @@ class DuoRTPolicy(PolicyBase):
             max_slice_ms=2.0,
             slow_batch_size=min(4, num_streams),
             step_dt_ms=50.0,
-            fast_precision="bf16",
             interpolate_actions=False,
-            anchor_to_slow_obs=True,
-            model_kwargs={"prompt_len": prompt_len},
+            anchor_to_slow_obs=eff_anchor,
         )
-        assert self.engine.deployment is not None
+        assert self.engine.deployment is not None and self.engine._fast_spec is not None
         self.helper.init_background_prompts(self.engine, self.num_streams)
-        sib_stream = torch.cuda.Stream(device="cuda:0")
-        with torch.cuda.device("cuda:0"), torch.cuda.stream(sib_stream):
+        self.dev = torch.device("cuda:0")
+        self._fg_stream = torch.cuda.Stream(device=self.dev)
+        self._fast_is_noise = bool(self.engine._fast_spec.fast_obs_is_noise)
+        with torch.cuda.device(self.dev), torch.cuda.stream(self._fg_stream):
             self._bg_slow_obs = [
-                torch.rand(self.engine.slow_obs_shape, dtype=torch.bfloat16, device="cuda:0")
+                torch.rand(self.engine.slow_obs_shape, dtype=torch.bfloat16, device=self.dev)
                 for _ in range(max(0, self.num_streams - 1))
             ]
-        sib_stream.synchronize()
+            self._fast_batch_buf = (
+                None
+                if self._fast_is_noise
+                else self.helper.make_bg_fast_obs(self.num_streams, self.engine.fast_obs_shape, self.dev)
+            )
+        self._fg_stream.synchronize()
         self._reset_hook: Optional[Callable[[], None]] = None
         self._step_idx = 0
         self.info = PolicyInfo(
@@ -1039,6 +1129,16 @@ class DuoRTPolicy(PolicyBase):
         self._ep_underruns: int = 0
         self._ep_cold_start_s: float = 0.0
         self._ep_telemetry_drained: bool = True
+
+    def _prepare_fast_batch(self, fast_obs: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+        if self._fast_is_noise:
+            return None
+        assert self._fast_batch_buf is not None and fast_obs is not None
+        with torch.cuda.device(self.dev), torch.cuda.stream(self._fg_stream):
+            self._fast_batch_buf[0].copy_(fast_obs.to(self.dev, dtype=torch.bfloat16))
+            out = self._fast_batch_buf.clone()
+        self._fg_stream.synchronize()
+        return out
 
     def set_reset_hook(self, hook: Optional[Callable[[], None]]) -> None:
         self._reset_hook = hook
@@ -1087,6 +1187,17 @@ class DuoRTPolicy(PolicyBase):
         if not self._ep_telemetry_drained:
             self.fast_ttac_ms.extend(self.engine.telemetry().fast_ttac_ms)
         self.engine.reset()
+        if self.num_streams > 1:
+            t_bg = self.engine.now_ns()
+            for s in range(1, self.num_streams):
+                self.engine.push_slow(self._bg_slow_obs[s - 1], stream_id=s, t_obs_ns=t_bg)
+            sched = self.engine._require_compiled()
+            deadline = time.monotonic() + 15.0
+            while not all(sched.stream_has_slow(s) for s in range(1, self.num_streams)):
+                if time.monotonic() > deadline:
+                    raise TimeoutError("DuoRTPolicy timed out warming background Slow streams")
+                time.sleep(0.001)
+            self.engine.reset_stats()
         self._ep_telemetry_drained = False
         self._step_idx = 0
         self._ep_act_us.clear()
@@ -1097,29 +1208,37 @@ class DuoRTPolicy(PolicyBase):
 
     def act(self, observation: Observation) -> ActionChunk:
         t0 = time.perf_counter()
-        cams, norm_st, instr = self.helper.prepare_inputs(observation)
+        proc = self.helper.prepare_inputs(
+            observation,
+            slow_obs_shape=self.engine.slow_obs_shape,
+            fast_obs_shape=self.engine.fast_obs_shape,
+            fast_obs_is_noise=self._fast_is_noise,
+        )
+        assert proc.slow_obs is not None
+        cams = proc.slow_obs
+        instr = proc.prompt or ""
 
         if self._step_idx == 0:
-            self.helper.update_slow_stage(self.engine, instr, norm_st, stream_id=0)
+            self.helper.update_slow_stage(self.engine, instr, proc.norm_state, stream_id=0)
+            fast_batch = self._prepare_fast_batch(proc.fast_obs)
             t_ns = self.engine.now_ns()
             self.engine.push_slow(cams, stream_id=0, t_obs_ns=t_ns)
-            for s in range(1, self.num_streams):
-                self.engine.push_slow(self._bg_slow_obs[s - 1], stream_id=s, t_obs_ns=t_ns)
-            self.engine.wait_ready()
+            self.engine.wait_ready(fast_batch)
             self.engine.reset_stats()
             actions, *_ = self.engine.sample_actions(t_ns, cpu=True)
             if self.fast_every_steps == 1:
-                self.engine.push_fast_batch()
+                self.engine.push_fast_batch(fast_batch)
         else:
             now_ns = self.engine.now_ns()
-            if (self._step_idx + 1) % self.slow_every_steps == 0:
-                if self.helper.discrete_state_input:
-                    self.helper.update_slow_stage(self.engine, instr, norm_st, stream_id=0)
+            slow_phase = (self.fast_every_steps - 2) % self.slow_every_steps
+            if self._step_idx % self.slow_every_steps == slow_phase:
+                if self.helper.slow_state_input:
+                    self.helper.update_slow_stage(self.engine, instr, proc.norm_state, stream_id=0)
                 self.engine.push_slow(cams, stream_id=0, t_obs_ns=now_ns)
                 for s in range(1, self.num_streams):
                     self.engine.push_slow(self._bg_slow_obs[s - 1], stream_id=s, t_obs_ns=now_ns)
             if (self._step_idx + 1) % self.fast_every_steps == 0:
-                self.engine.push_fast_batch(t_obs_ns=now_ns)
+                self.engine.push_fast_batch(self._prepare_fast_batch(proc.fast_obs), t_obs_ns=now_ns)
             actions, _fa, _sa, u = self.engine.sample_actions(now_ns, cpu=True)
             self.underruns += int(u)
             self._ep_underruns += int(u)
@@ -1132,7 +1251,7 @@ class DuoRTPolicy(PolicyBase):
             self.act_latencies_us.append(us)
             self._ep_act_us.append(us)
         self._step_idx += 1
-        act = self.helper.unnormalize_action(actions[0])
+        act = self.helper.postprocess_chunk(actions[0], horizon=1, context=proc.context)[0]
         return ActionChunk(actions=[Action(data=act)], control_hz=20.0, inference_latency_s=lat_s)
 
 
@@ -1499,16 +1618,17 @@ def evaluate_policy_suite(
                     scorer="success_at_end",
                     max_steps=grp_max_steps,
                 )
-                ev_log = inspect_eval(
+                ev_logs = inspect_eval(
                     task,
                     policy=policy,
                     embodiment=embodiment,
                     log_dir=str(log_dir),
                     fail_on_error=True,
                     store_frames=False,
-                    store_records=False,
+                    store_actions=False,
                 )
                 embodiment._finalize_episode_if_needed()
+                ev_log = ev_logs[0]
                 if getattr(ev_log, "status", "success") != "success":
                     raise RuntimeError(
                         f"inspect_eval failed on {suite_tag}/{grp_name}: "
@@ -1650,16 +1770,36 @@ def build_suite_result(
     return result
 
 
-def merge_shard_files(shard_paths: Sequence[pathlib.Path], out_path: pathlib.Path) -> None:
+def _format_static_bench_desc(n_tasks: int, suites: Sequence[str]) -> str:
+    short = ", ".join(s.replace("libero_", "") for s in suites)
+    return f"LIBERO-Static ({n_tasks} tasks across {short} @ 20 Hz real-time)"
+
+
+def merge_shard_files(
+    shard_paths: Sequence[pathlib.Path],
+    out_path: pathlib.Path,
+    *,
+    keep_raw_samples: bool = False,
+) -> None:
     shards = [json.loads(p.read_text(encoding="utf-8")) for p in shard_paths]
     if not shards:
         raise ValueError("No shard files provided")
-    expected_num_shards = int(shards[0]["num_shards"])
-    got_shard_indices = sorted(int(sh["shard_index"]) for sh in shards)
-    if any(int(sh["num_shards"]) != expected_num_shards for sh in shards) or got_shard_indices != list(range(expected_num_shards)):
-        raise ValueError(
-            f"Incomplete or mismatched shard set: expected indices 0..{expected_num_shards - 1}, got {got_shard_indices}"
-        )
+    first_n_shards = int(shards[0].get("num_shards", 1))
+    is_sharded = first_n_shards > 1
+    if is_sharded:
+        expected_num_shards = first_n_shards
+        got_shard_indices = sorted(int(sh.get("shard_index", -1)) for sh in shards)
+        if (
+            any(int(sh.get("num_shards", -1)) != expected_num_shards for sh in shards)
+            or got_shard_indices != list(range(expected_num_shards))
+        ):
+            raise ValueError(
+                f"Incomplete or mismatched shard set: expected indices 0..{expected_num_shards - 1}, got {got_shard_indices}"
+            )
+    else:
+        if any(int(sh.get("num_shards", 1)) != 1 for sh in shards):
+            raise ValueError("Cannot mix multi-shard fragments with standalone suite partition files in --merge-shards")
+        expected_num_shards = 1
 
     gpu_name = shards[0].get("gpu", "NVIDIA GeForce RTX 4090")
     by_key: Dict[Tuple[str, str, int], List[Dict[str, Any]]] = {}
@@ -1680,16 +1820,17 @@ def merge_shard_files(shard_paths: Sequence[pathlib.Path], out_path: pathlib.Pat
     )
 
     suite_rank = {s: idx for idx, s in enumerate(CANONICAL_SUITES)}
+    expected_scenes_by_bucket: Dict[Tuple[str, int], Set[str]] = {}
 
     merged_runs: List[Dict[str, Any]] = []
     for suite_tag, pol_label, n_streams in sorted_keys:
         parts = by_key[(suite_tag, pol_label, n_streams)]
-        if len(parts) != expected_num_shards:
+        if is_sharded and len(parts) != expected_num_shards:
             raise RuntimeError(
                 f"Run ({suite_tag}, {pol_label}, N={n_streams}) present in {len(parts)}/{expected_num_shards} shards"
             )
         all_recs: List[Dict[str, Any]] = []
-        seen_ids = set()
+        seen_ids: Set[str] = set()
         raw_chunk: List[float] = []
         raw_ttac: List[float] = []
         raw_act: List[float] = []
@@ -1704,9 +1845,19 @@ def merge_shard_files(shard_paths: Sequence[pathlib.Path], out_path: pathlib.Pat
             raw_ttac.extend(float(x) for x in pr.get("_raw_ttac_ms", []))
             raw_act.extend(float(x) for x in pr.get("_raw_act_us", []))
 
+        bucket = (suite_tag, n_streams)
+        if bucket not in expected_scenes_by_bucket:
+            expected_scenes_by_bucket[bucket] = set(seen_ids)
+        elif seen_ids != expected_scenes_by_bucket[bucket]:
+            raise RuntimeError(
+                f"Scene set mismatch across policies in {suite_tag} (N={n_streams}): "
+                f"{pol_label} has {len(seen_ids)} scenes, expected {len(expected_scenes_by_bucket[bucket])}"
+            )
+
         if suite_tag == "LIBERO-Static":
             all_recs.sort(key=lambda r: (suite_rank.get(r["suite"], 99), int(r["task_id"]), int(r["init_idx"])))
-            grp_names = list(CANONICAL_SUITES)
+            present_suites = {str(r.get("suite")) for r in all_recs}
+            grp_names = [s for s in CANONICAL_SUITES if s in present_suites]
         else:
             dyn_grp_pairs = sorted(
                 {(float(r.get("speed_mps", 0.0)), str(r["group"])) for r in all_recs}
@@ -1726,22 +1877,47 @@ def merge_shard_files(shard_paths: Sequence[pathlib.Path], out_path: pathlib.Pat
         part_models = {str(p["model"]) for p in parts}
         if len(part_models) != 1:
             raise ValueError(f"Mismatched models across shards for {suite_tag}/{pol_label}: {sorted(part_models)}")
-        merged_runs.append(
-            build_suite_result(
-                suite_tag=suite_tag,
-                policy_label=pol_label,
-                num_streams=n_streams,
-                all_recs=all_recs,
-                group_names=grp_names,
-                raw_chunk_ms=raw_chunk,
-                raw_ttac_ms=raw_ttac,
-                raw_act_us=raw_act,
-                has_underruns=("Async" in pol_label or "DuoRT" in pol_label),
-                total_underruns=sum(int(r.get("ep_underruns", 0)) for r in all_recs),
-                keep_raw_samples=False,
-                model_label=next(iter(part_models)),
-            )
+        if len(parts) > 1:
+            if any("chunk_infer_p50_ms" in p for p in parts) and not all(p.get("_raw_chunk_ms") for p in parts):
+                raise ValueError(
+                    f"Cannot merge multi-part chunk latency percentiles for {suite_tag}/{pol_label} without "
+                    "_raw_chunk_ms; pass --keep-raw-samples when running partitions"
+                )
+            if any("fast_ttac_p50_ms" in p for p in parts) and not all(p.get("_raw_ttac_ms") for p in parts):
+                raise ValueError(
+                    f"Cannot merge multi-part Fast TTAC percentiles for {suite_tag}/{pol_label} without "
+                    "_raw_ttac_ms; pass --keep-raw-samples when running partitions"
+                )
+            if any("act_p50_us" in p for p in parts) and not all(p.get("_raw_act_us") for p in parts):
+                raise ValueError(
+                    f"Cannot merge multi-part act() latency percentiles for {suite_tag}/{pol_label} without "
+                    "_raw_act_us; pass --keep-raw-samples when running partitions"
+                )
+        merged_row = build_suite_result(
+            suite_tag=suite_tag,
+            policy_label=pol_label,
+            num_streams=n_streams,
+            all_recs=all_recs,
+            group_names=grp_names,
+            raw_chunk_ms=raw_chunk,
+            raw_ttac_ms=raw_ttac,
+            raw_act_us=raw_act,
+            has_underruns=("Async" in pol_label or "DuoRT" in pol_label),
+            total_underruns=sum(int(r.get("ep_underruns", 0)) for r in all_recs),
+            keep_raw_samples=keep_raw_samples,
+            model_label=next(iter(part_models)),
         )
+        if len(parts) == 1:
+            for lat_k in (
+                "chunk_infer_p50_ms",
+                "chunk_infer_p99_ms",
+                "fast_ttac_p50_ms",
+                "fast_ttac_p99_ms",
+                "act_p50_us",
+            ):
+                if lat_k not in merged_row and lat_k in parts[0]:
+                    merged_row[lat_k] = parts[0][lat_k]
+        merged_runs.append(merged_row)
 
     attach_paired_speedups(merged_runs)
     static_runs = [r for r in merged_runs if r["suite"] == "LIBERO-Static"]
@@ -1751,8 +1927,10 @@ def merge_shard_files(shard_paths: Sequence[pathlib.Path], out_path: pathlib.Pat
     traj_indices = sorted({int(ep["traj_index"]) for ep in dyn_runs[0]["episodes_detail"]}) if dyn_runs else []
     bench_descs: List[str] = []
     if static_eps > 0:
-        n_st_tasks = len({(str(ep["suite"]), int(ep["task_id"])) for ep in static_runs[0]["episodes_detail"]})
-        bench_descs.append(f"LIBERO-Static ({n_st_tasks} tasks across spatial, object, goal, 10 @ 20 Hz real-time)")
+        st_detail = static_runs[0]["episodes_detail"]
+        n_st_tasks = len({(str(ep["suite"]), int(ep["task_id"])) for ep in st_detail})
+        st_suites = [s for s in CANONICAL_SUITES if any(str(ep["suite"]) == s for ep in st_detail)]
+        bench_descs.append(_format_static_bench_desc(n_st_tasks, st_suites))
     if dyn_eps > 0:
         dyn_detail = dyn_runs[0]["episodes_detail"]
         n_dyn_tasks = len({(str(ep["suite"]), int(ep["task_id"])) for ep in dyn_detail})
@@ -1760,18 +1938,22 @@ def merge_shard_files(shard_paths: Sequence[pathlib.Path], out_path: pathlib.Pat
         dyn_speeds = [float(ep["speed_mps"]) for ep in dyn_detail]
         bench_descs.append(_format_dynamic_bench_desc(n_dyn_tasks, n_dyn_fams, dyn_speeds))
 
+    protocol_info: Dict[str, Any] = {
+        "static_episodes": static_eps,
+        "dynamic_episodes": dyn_eps,
+        "traj_indices": traj_indices,
+        "num_shards": expected_num_shards,
+    }
+    if not is_sharded and len(shards) > 1:
+        protocol_info["num_partitions"] = len(shards)
+
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(
         json.dumps(
             {
                 "gpu": gpu_name,
                 "harness": "robocurve/inspect-robots",
-                "protocol": {
-                    "static_episodes": static_eps,
-                    "dynamic_episodes": dyn_eps,
-                    "traj_indices": traj_indices,
-                    "num_shards": expected_num_shards,
-                },
+                "protocol": protocol_info,
                 "benchmarks": bench_descs,
                 "runs": merged_runs,
             },
@@ -1779,7 +1961,7 @@ def merge_shard_files(shard_paths: Sequence[pathlib.Path], out_path: pathlib.Pat
         ),
         encoding="utf-8",
     )
-    print(f"[RealtimeBench] Merged {expected_num_shards} shards -> {out_path}", flush=True)
+    print(f"[RealtimeBench] Merged {len(shards)} input file(s) -> {out_path}", flush=True)
 
 
 def attach_paired_speedups(runs: List[Dict[str, Any]]) -> None:
@@ -1844,7 +2026,7 @@ def main() -> None:
         "--checkpoint",
         type=str,
         default="lerobot/pi05_libero_finetuned_v044",
-        help="Hugging Face repo ID or local Pi0.5 checkpoint directory",
+        help="Hugging Face repo ID (or repo:subpath) or local VLA checkpoint directory",
     )
     parser.add_argument(
         "--model-label",
@@ -1852,9 +2034,34 @@ def main() -> None:
         default=None,
         help="Optional display identifier recorded in JSON output (defaults to --checkpoint)",
     )
+    parser.add_argument(
+        "--embodiment-tag",
+        type=str,
+        default=None,
+        help="Optional embodiment or dataset tag for multi-embodiment checkpoints",
+    )
+    parser.add_argument(
+        "--duort-precision",
+        choices=["auto", "bf16", "fp8"],
+        default="bf16",
+        help="Fast head precision for DuoRT policy (default: bf16; 'auto' selects fp8 on SM89+)",
+    )
+    parser.add_argument(
+        "--anchor-to-slow-obs",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override Slow-observation chunk time anchoring for async policies",
+    )
     parser.add_argument("--dyn-repo", type=pathlib.Path, default=None, help="Path to cloned LIBERO-Dynamic repository")
-    parser.add_argument("--merge-shards", type=pathlib.Path, nargs="+", default=None, help="Merge completed shard JSON files into --out-json")
+    parser.add_argument("--merge-shards", type=pathlib.Path, nargs="+", default=None, help="Merge completed shard/suite JSON files into --out-json")
+    parser.add_argument("--keep-raw-samples", action="store_true", help="Preserve raw latency samples in JSON output")
     parser.add_argument("--suites", type=str, default="static,dynamic", help="Comma-separated suites to run: static,dynamic")
+    parser.add_argument(
+        "--task-suites",
+        type=str,
+        default=",".join(CANONICAL_SUITES),
+        help="Comma-separated LIBERO task suites to evaluate (subset of libero_spatial,libero_object,libero_goal,libero_10)",
+    )
     parser.add_argument(
         "--policies",
         type=str,
@@ -1871,18 +2078,19 @@ def main() -> None:
     parser.add_argument(
         "--latin-probe",
         action="store_true",
-        help="Evaluate a balanced 1/3 Latin-square subset covering all 40 tasks, 3 motion families, and 3 speeds equally",
+        help="Evaluate a balanced 1/3 Latin-square subset covering all tasks, 3 motion families, and 3 speeds equally",
     )
     parser.add_argument("--dyn-max-steps", type=int, default=600, help="Max control steps per LIBERO-Dynamic episode")
     parser.add_argument("--num-shards", type=int, default=1, help="Total shards for multi-GPU parallel evaluation")
     parser.add_argument("--shard-index", type=int, default=0, help="0-based index of this shard")
     parser.add_argument("--live-jsonl", type=pathlib.Path, default=None, help="Append/resume per-episode JSONL path")
     parser.add_argument("--log-dir", type=pathlib.Path, default=None)
+    parser.add_argument("--work-dir", type=pathlib.Path, default=None, help="Working directory for effective dynamic configs")
     parser.add_argument("--out-json", type=pathlib.Path, default=pathlib.Path("benchmarks/libero_dynamic_eval.json"))
     args = parser.parse_args()
 
     if args.merge_shards:
-        merge_shard_files(args.merge_shards, args.out_json)
+        merge_shard_files(args.merge_shards, args.out_json, keep_raw_samples=bool(args.keep_raw_samples))
         return
 
     valid_suites = {"static", "dynamic"}
@@ -1893,6 +2101,15 @@ def main() -> None:
         or any(s not in valid_suites for s in selected_suites)
     ):
         raise ValueError(f"--suites must be a non-empty subset of {sorted(valid_suites)}, got {args.suites!r}")
+
+    raw_task_suites = [s.strip() for s in args.task_suites.split(",") if s.strip()]
+    if (
+        not raw_task_suites
+        or len(set(raw_task_suites)) != len(raw_task_suites)
+        or any(s not in CANONICAL_SUITES for s in raw_task_suites)
+    ):
+        raise ValueError(f"--task-suites must be a non-empty subset of {list(CANONICAL_SUITES)}, got {args.task_suites!r}")
+    selected_task_suites = [s for s in CANONICAL_SUITES if s in raw_task_suites]
 
     valid_policies = {"sync", "compiled_sync", "pytorch_async", "duort"}
     selected_policies = [p.strip() for p in args.policies.split(",") if p.strip()]
@@ -1915,31 +2132,44 @@ def main() -> None:
             f"and --fast-every-steps ({args.fast_every_steps}) must all be >= 1"
         )
 
-    log_dir = args.log_dir if args.log_dir is not None else pathlib.Path(f"/tmp/inspect_logs_s{args.shard_index}")
+    pid_tag = f"s{args.shard_index}_{os.getpid()}"
+    log_dir = args.log_dir if args.log_dir is not None else pathlib.Path(f"/tmp/inspect_logs_{pid_tag}")
     log_dir.mkdir(parents=True, exist_ok=True)
     args.log_dir = log_dir
     gpu_name = torch.cuda.get_device_name(0)
+    eff_duort_prec = args.duort_precision
+    if eff_duort_prec == "auto":
+        eff_duort_prec = "fp8" if torch.cuda.get_device_capability(0) >= (8, 9) else "bf16"
     print(
         f"[RealtimeBench] GPU={gpu_name} | mode={args.mode} | suites={','.join(selected_suites)} | "
-        f"policies={','.join(selected_policies)} | shard={args.shard_index}/{args.num_shards} | log_dir={args.log_dir}",
+        f"task_suites={','.join(selected_task_suites)} | policies={','.join(selected_policies)} | "
+        f"duort_prec={eff_duort_prec} | shard={args.shard_index}/{args.num_shards} | log_dir={args.log_dir}",
         flush=True,
     )
 
-    pi05_cfg, pi05_dir = resolve_checkpoint(args.checkpoint)
+    ckpt_cfg, ckpt_dir = resolve_checkpoint(args.checkpoint)
     model_label = str(args.model_label or args.checkpoint)
-    pi05_helper = ModelPreprocHelper(pi05_dir, cfg_dict=pi05_cfg)
+    model_helper = ModelPreprocHelper(
+        ckpt_dir,
+        cfg_dict=ckpt_cfg,
+        embodiment_tag=args.embodiment_tag,
+        duort_precision=eff_duort_prec,
+    )
 
     stream_counts = tuple(int(x.strip()) for x in args.streams.split(",") if x.strip())
     levels = ["l1", "l2", "l3"]
     speeds = parse_speeds_arg(args.speeds)
 
     if args.mode == "smoke":
-        candidate_tasks = [("libero_spatial", 0), ("libero_10", 0)]
+        if len(selected_task_suites) == 1:
+            candidate_tasks = [(selected_task_suites[0], 0), (selected_task_suites[0], 1)]
+        else:
+            candidate_tasks = [(selected_task_suites[0], 0), (selected_task_suites[-1], 0)]
         static_inits = [0]
         dyn_trajs = [0]
         dyn_max_steps = 120
     else:
-        candidate_tasks = [(suite, tid) for suite in CANONICAL_SUITES for tid in range(10)]
+        candidate_tasks = [(suite, tid) for suite in selected_task_suites for tid in range(10)]
         static_inits = [int(x.strip()) for x in args.static_inits.split(",") if x.strip()]
         dyn_trajs = [int(x.strip()) for x in args.traj_indices.split(",") if x.strip()]
         dyn_max_steps = int(args.dyn_max_steps)
@@ -1947,7 +2177,7 @@ def main() -> None:
     static_tasks = candidate_tasks if "static" in selected_suites else []
     dyn_tasks = candidate_tasks if "dynamic" in selected_suites else []
 
-    work_dir = pathlib.Path(f"/tmp/libero_dyn_work_s{args.shard_index}")
+    work_dir = args.work_dir if args.work_dir is not None else pathlib.Path(f"/tmp/libero_dyn_work_{pid_tag}")
     os.environ["LIBERO_DYNAMIC_LOG_DIR"] = str(work_dir / "libero_dynamic_logs")
     os.environ["LIBERO_DYNAMIC_AUTO_FINALIZE"] = "false"
     dyn_args_by_speed, items_by_id, all_static_scenes, all_dyn_scenes = build_static_and_dynamic_scenes(
@@ -1968,7 +2198,7 @@ def main() -> None:
 
     # Compute uniform prompt_len across all scenes and background stream instructions so all shards compile identical shapes
     all_instrs = [sc.instruction for sc in (all_static_scenes + all_dyn_scenes)] + list(_BG_INSTRUCTIONS)
-    pi05_plen = max(pi05_helper.prompt_len_for(ins) for ins in all_instrs)
+    model_plen = max(model_helper.prompt_len_for(ins) for ins in all_instrs)
 
     if args.latin_probe and all_dyn_scenes:
         if len(speeds) % len(levels) != 0:
@@ -1994,13 +2224,18 @@ def main() -> None:
     print(
         f"[RealtimeBench] Shard {args.shard_index}/{args.num_shards}: "
         f"{len(static_scenes)}/{len(all_static_scenes)} static LIBERO scenes, "
-        f"{len(dyn_scenes)}/{len(all_dyn_scenes)} LIBERO-Dynamic scenes (prompt_len={pi05_plen})",
+        f"{len(dyn_scenes)}/{len(all_dyn_scenes)} LIBERO-Dynamic scenes (prompt_len={model_plen})",
         flush=True,
     )
 
     static_groups = _group_static_scenes(static_scenes)
     dyn_groups = _group_dynamic_scenes(dyn_scenes, dyn_max_steps, speeds)
-    keep_raw = args.num_shards > 1
+    keep_raw = bool(
+        args.keep_raw_samples
+        or args.num_shards > 1
+        or len(selected_task_suites) < len(CANONICAL_SUITES)
+        or len(selected_suites) < 2
+    )
 
     embodiment = LiberoRealtimeEmbodiment(items_by_id, dyn_args_by_speed)
     all_runs: List[Dict[str, Any]] = []
@@ -2009,33 +2244,40 @@ def main() -> None:
             sync_k = int(args.sync_horizon)
             slow_ev = int(args.slow_every_steps)
             fast_ev = int(args.fast_every_steps)
+            anchor_opt = args.anchor_to_slow_obs
             policy_catalog: Dict[str, Tuple[str, Callable[[], PolicyBase]]] = {
                 "sync": (
                     f"SyncChunk (K={sync_k}, N={n_streams})",
                     lambda n=n_streams, k=sync_k: SyncChunkPolicy(
-                        pi05_helper, prompt_len=pi05_plen, chunk_horizon=k, num_streams=n, compile_fast=False
+                        model_helper, prompt_len=model_plen, chunk_horizon=k, num_streams=n, compile_fast=False
                     ),
                 ),
                 "compiled_sync": (
                     f"CompiledSync (K={fast_ev}, N={n_streams})",
                     lambda n=n_streams, k=fast_ev: SyncChunkPolicy(
-                        pi05_helper, prompt_len=pi05_plen, chunk_horizon=k, num_streams=n, compile_fast=True
+                        model_helper, prompt_len=model_plen, chunk_horizon=k, num_streams=n, compile_fast=True
                     ),
                 ),
                 "pytorch_async": (
                     f"PyTorchAsync (SDPA, K={fast_ev}, N={n_streams})",
-                    lambda n=n_streams, se=slow_ev, fe=fast_ev: PyTorchAsyncPolicy(
-                        pi05_helper, prompt_len=pi05_plen, num_streams=n, slow_every_steps=se, fast_every_steps=fe
+                    lambda n=n_streams, se=slow_ev, fe=fast_ev, ao=anchor_opt: PyTorchAsyncPolicy(
+                        model_helper,
+                        prompt_len=model_plen,
+                        num_streams=n,
+                        slow_every_steps=se,
+                        fast_every_steps=fe,
+                        anchor_to_slow_obs=ao,
                     ),
                 ),
                 "duort": (
                     f"DuoRT (Engine, K={fast_ev}, N={n_streams})",
-                    lambda n=n_streams, se=slow_ev, fe=fast_ev: DuoRTPolicy(
-                        pi05_helper,
-                        prompt_len=pi05_plen,
+                    lambda n=n_streams, se=slow_ev, fe=fast_ev, ao=anchor_opt: DuoRTPolicy(
+                        model_helper,
+                        prompt_len=model_plen,
                         num_streams=n,
                         slow_every_steps=se,
                         fast_every_steps=fe,
+                        anchor_to_slow_obs=ao,
                     ),
                 ),
             }
@@ -2044,7 +2286,7 @@ def main() -> None:
                 "static": (
                     "LIBERO-Static",
                     static_groups,
-                    f"LIBERO-Static ({len(static_tasks)} tasks across spatial, object, goal, 10 @ 20 Hz real-time)",
+                    _format_static_bench_desc(len(static_tasks), selected_task_suites),
                 ),
                 "dynamic": (
                     "LIBERO-Dynamic",

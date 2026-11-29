@@ -11,7 +11,6 @@ import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -99,65 +98,18 @@ def _make_engine_from_deployment(
     fast_rate_hz: float = 20.0,
     max_slice_ms: float = 2.0,
 ) -> Engine:
-    act_slow = [list(p) for p in slow_devices[: min(num_streams, len(slow_devices))]]
-    act_fast = list(fast_devices[: min(num_streams, len(fast_devices))])
-    eng = Engine(
+    return Engine(
+        deployment=dep,
         num_streams=num_streams,
-        action_dim=dep.action_dim,
-        slow_obs_shape=dep.slow_obs_shape,
-        fast_obs_shape=dep.fast_obs_shape,
-        step_dt_ms=dep.step_dt_ms,
-        max_q_len=dep.max_q_len,
-        max_q_heads=dep.max_q_heads,
-    )
-    eng.deployment = dep
-    P = len(act_slow[0])
-    slow_fns = []
-    for p_idx in range(P):
-        m_map = {act_slow[r][p_idx]: dep.slow_replicas[r][p_idx] for r in range(len(act_slow))}
-
-        def _make_s(mp: Dict[int, nn.Module]):
-            def _s(inp, ctx):
-                return mp[ctx.device.index](inp, ctx)
-
-            return _s
-
-        slow_fns.append(_make_s(m_map))
-
-    if P == 1:
-        eng.stage(
-            rate_hz=slow_rate_hz,
-            devices=[p[0] for p in act_slow],
-            publishes=dep.channel,
-            max_slice_ms=max_slice_ms,
-            batch_size=4,
-        )(slow_fns[0])
-    else:
-        eng.pipeline(
-            slow_fns,
-            rate_hz=slow_rate_hz,
-            publishes=dep.channel,
-            devices=act_slow,
-            max_slice_ms=max_slice_ms,
-            batch_size=4,
-        )
-
-    f_map = {act_fast[f_idx]: dep.fast_shards[f_idx] for f_idx in range(len(act_fast))}
-
-    def _f(fast_obs, state, frozen_prefix):
-        return f_map[fast_obs.device.index](fast_obs, state, frozen_prefix)
-
-    eng.stage(
-        rate_hz=fast_rate_hz,
-        devices=act_fast,
-        reads=dep.channel,
+        slow_devices=slow_devices,
+        fast_devices=fast_devices,
+        slow_rate_hz=slow_rate_hz,
+        fast_rate_hz=fast_rate_hz,
         deadline_ms=deadline_ms,
-        horizon_ms=dep.chunk_size * dep.step_dt_ms,
-        fast_obs_is_noise=dep.fast_obs_is_noise,
-    )(_f)
-    eng.calibration_info = eng.compile_and_calibrate()
-    eng.reset()
-    return eng
+        max_slice_ms=max_slice_ms,
+        slow_batch_size=4,
+        auto_start=False,
+    )
 
 
 def verify_bf16_parity(
@@ -1202,7 +1154,12 @@ def main() -> None:
     parser.add_argument("--duration-sec", type=float, default=4.0)
     parser.add_argument("--deadline-ms", type=float, default=25.0)
     parser.add_argument("--num-cameras", type=int, default=0, help="Override camera count (0 = checkpoint default)")
-    parser.add_argument("--embodiment-tag", type=str, default=None, help="Optional GR00T embodiment tag")
+    parser.add_argument(
+        "--embodiment-tag",
+        type=str,
+        default=None,
+        help="Optional embodiment or dataset tag for multi-embodiment checkpoints",
+    )
     parser.add_argument("--embodiment-id", type=int, default=None, help="Optional explicit embodiment projector ID")
     parser.add_argument(
         "--out",
@@ -1212,10 +1169,10 @@ def main() -> None:
     args = parser.parse_args()
     stream_counts = [int(x.strip()) for x in args.streams.split(",") if x.strip()]
     mkw: Dict[str, Any] = {}
-    if args.num_cameras > 0:
-        mkw["num_cameras"] = args.num_cameras
     if args.embodiment_tag is not None:
         mkw["embodiment_tag"] = args.embodiment_tag
+    if args.num_cameras > 0:
+        mkw["num_cameras"] = args.num_cameras
     if args.embodiment_id is not None:
         mkw["embodiment_id"] = args.embodiment_id
 

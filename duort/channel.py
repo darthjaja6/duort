@@ -711,6 +711,7 @@ class Engine:
         self,
         model: Optional[str] = None,
         *,
+        deployment: Optional[object] = None,
         slow: Optional[nn.Module] = None,
         fast: Optional[nn.Module] = None,
         num_streams: int = 1,
@@ -751,15 +752,18 @@ class Engine:
         """
         if num_streams < 1:
             raise ValueError(f"num_streams must be >= 1, got {num_streams}")
-        if model is not None and (slow is not None or fast is not None):
-            raise ValueError("Pass either 'model=...' or '(slow=..., fast=...)', not both")
+        n_sources = int(model is not None) + int(deployment is not None) + int(slow is not None or fast is not None)
+        if n_sources > 1:
+            raise ValueError("Pass at most one of 'model=...', 'deployment=...', or '(slow=..., fast=...)'")
         if (slow is None) != (fast is None):
             raise ValueError("Modular composition requires passing both slow=... and fast=...")
         if model is None and fast_precision is not None:
             raise ValueError(
                 "fast_precision can only be passed when loading a model via model=...; "
-                "configure precision directly on your FastHead instance when using (slow=..., fast=...) or @engine.stage"
+                "configure precision directly on your FastHead / DualSystemDeployment otherwise"
             )
+        if model is None and model_kwargs is not None:
+            raise ValueError("model_kwargs can only be passed when loading a model via model=...")
 
         self.num_streams = int(num_streams)
         self.max_slow_aoi_ms = max_slow_aoi_ms
@@ -792,41 +796,70 @@ class Engine:
         self.bucket_durations_ms: Dict[int, float] = {}
         self._retained_tensors: List[object] = []
 
-        if model is not None or slow is not None:
-            from .models.base import FastHead, ModelRegistry, SlowBackbone, deploy_modules
+        if model is not None or deployment is not None or slow is not None:
+            from .models.base import DualSystemDeployment, FastHead, ModelRegistry, SlowBackbone, deploy_modules
 
-            slow_topo = _parse_slow_topology((0,) if slow_devices is None else slow_devices)
-            if fast_devices is None:
-                if len(slow_topo[0]) > 1:
+            if deployment is not None:
+                if not isinstance(deployment, DualSystemDeployment):
+                    raise TypeError(f"deployment must be a DualSystemDeployment, got {type(deployment).__name__}")
+                if not deployment.slow_replicas or not deployment.slow_replicas[0] or not deployment.fast_shards:
+                    raise ValueError("deployment must contain at least one slow replica and one fast shard")
+                dep_slow_topo = tuple(
+                    tuple(_module_device_index(m) for m in rep) for rep in deployment.slow_replicas
+                )
+                dep_fast_topo = tuple(_module_device_index(m) for m in deployment.fast_shards)
+                slow_topo = dep_slow_topo if slow_devices is None else _parse_slow_topology(slow_devices)
+                f_topo = dep_fast_topo if fast_devices is None else _normalize_fast_devices(fast_devices)
+                act_slow = list(slow_topo[: min(self.num_streams, len(slow_topo))])
+                act_fast = list(f_topo[: min(self.num_streams, len(f_topo))])
+                exp_slow = list(dep_slow_topo[: len(act_slow)])
+                if len(dep_slow_topo) < len(act_slow) or act_slow != exp_slow:
                     raise ValueError(
-                        "fast_devices must be specified explicitly when slow_devices uses multi-stage pipeline parallelism"
+                        f"deployment slow devices {[list(p) for p in dep_slow_topo]} "
+                        f"are incompatible with active slow_devices={[list(p) for p in act_slow]}"
                     )
-                f_topo = tuple(pipe[0] for pipe in slow_topo)
+                exp_fast = list(dep_fast_topo[: len(act_fast)])
+                if len(dep_fast_topo) < len(act_fast) or act_fast != exp_fast:
+                    raise ValueError(
+                        f"deployment fast devices {list(dep_fast_topo)} "
+                        f"are incompatible with active fast_devices={act_fast}"
+                    )
+                if prompt is not None:
+                    for rep in deployment.slow_replicas:
+                        if isinstance(rep[0], SlowBackbone):
+                            rep[0].set_prompt(prompt)
+                dep = deployment
             else:
-                f_topo = _normalize_fast_devices(fast_devices)
-
-            act_slow = list(slow_topo[: min(self.num_streams, len(slow_topo))])
-            act_fast = list(f_topo[: min(self.num_streams, len(f_topo))])
-
-            if model is not None:
-                eff_precision = "bf16" if fast_precision is None else fast_precision
-                dep = ModelRegistry.build_for_engine(
-                    model,
-                    slow_devices=act_slow,
-                    fast_devices=act_fast,
-                    fast_precision=eff_precision,
-                    prompt=prompt,
-                    **(model_kwargs or {}),
-                )
-            else:
-                assert isinstance(slow, SlowBackbone) and isinstance(fast, FastHead)
-                dep = deploy_modules(
-                    slow,
-                    fast,
-                    slow_devices=act_slow,
-                    fast_devices=act_fast,
-                    prompt=prompt,
-                )
+                slow_topo = _parse_slow_topology((0,) if slow_devices is None else slow_devices)
+                if fast_devices is None:
+                    if len(slow_topo[0]) > 1:
+                        raise ValueError(
+                            "fast_devices must be specified explicitly when slow_devices uses multi-stage pipeline parallelism"
+                        )
+                    f_topo = tuple(pipe[0] for pipe in slow_topo)
+                else:
+                    f_topo = _normalize_fast_devices(fast_devices)
+                act_slow = list(slow_topo[: min(self.num_streams, len(slow_topo))])
+                act_fast = list(f_topo[: min(self.num_streams, len(f_topo))])
+                if model is not None:
+                    eff_precision = "bf16" if fast_precision is None else fast_precision
+                    dep = ModelRegistry.build_for_engine(
+                        model,
+                        slow_devices=act_slow,
+                        fast_devices=act_fast,
+                        fast_precision=eff_precision,
+                        prompt=prompt,
+                        **(model_kwargs or {}),
+                    )
+                else:
+                    assert isinstance(slow, SlowBackbone) and isinstance(fast, FastHead)
+                    dep = deploy_modules(
+                        slow,
+                        fast,
+                        slow_devices=act_slow,
+                        fast_devices=act_fast,
+                        prompt=prompt,
+                    )
 
             self.deployment = dep
             self.action_dim = int(action_dim) if action_dim is not None else dep.action_dim

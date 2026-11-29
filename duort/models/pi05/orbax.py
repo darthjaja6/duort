@@ -10,6 +10,8 @@ from typing import Any, Dict, List, Tuple
 
 import torch
 
+from .config import _PALIGEMMA_TOKENIZER_REPO
+
 
 def is_orbax_checkpoint_dir(path: Path) -> bool:
     return (path / "params" / "_METADATA").is_file() and (path / "params" / "manifest.ocdbt").is_file()
@@ -106,7 +108,7 @@ def convert_orbax_pi05_checkpoint(
     np, _ = _require_orbax_deps(orbax_dir)
     from safetensors.torch import save_file
 
-    from .hub import download_hf_file
+    from ..hub import download_hf_file
 
     orbax_dir = orbax_dir.resolve()
     params_dir = orbax_dir / "params"
@@ -359,7 +361,7 @@ def convert_orbax_pi05_checkpoint(
         }
         (tmp_dir / "config.json").write_text(json.dumps(cfg_out, indent=2), encoding="utf-8")
 
-        base_tok_path = download_hf_file("mlx-community/paligemma-3b-mix-224-8bit", "tokenizer.json")
+        base_tok_path = download_hf_file(_PALIGEMMA_TOKENIZER_REPO, "tokenizer.json")
         tok_json = json.loads(base_tok_path.read_text(encoding="utf-8"))
         tok_json["post_processor"] = {
             "type": "TemplateProcessing",

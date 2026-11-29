@@ -59,7 +59,7 @@ pip install -e ".[all]" --no-build-isolation   # or: docker build -t duort .
 Launch an OpenPI-compatible multi-stream policy server or run a standalone GPU benchmark:
 
 ```bash
-duort serve --model lerobot/smolvla_base --streams 8 --port 8000
+duort serve --model lerobot/smolvla_base --embodiment-tag so100 --streams 8 --port 8000
 duort bench --model lerobot/smolvla_base --streams 1,4,8
 ```
 
