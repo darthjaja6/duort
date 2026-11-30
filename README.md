@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./docs/logo.svg" width="76" alt="DuoRT Logo">
+</p>
+
 <h1 align="center">DuoRT</h1>
 
 <h3 align="center">
