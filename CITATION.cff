@@ -1,0 +1,11 @@
+cff-version: 1.2.0
+message: "If you use DuoRT in your research, please cite it using the metadata below."
+type: software
+title: "DuoRT: Fast Serving Engine for System 1 + System 2 Robot Policies"
+authors:
+  - name: "DuoRT Team"
+version: 0.1.0
+date-released: "2026-11-29"
+license: Apache-2.0
+repository-code: "https://github.com/duort-project/duort"
+url: "https://github.com/duort-project/duort"
