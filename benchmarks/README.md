@@ -6,7 +6,7 @@ Evaluations run at `20 Hz` (`50 ms` physics step) on [`LIBERO-Dynamic`](https://
 
 ### 1.1 Zero-Retraining Single Robot (`1x RTX 5090`, `1,800` Episodes)
 
-Serving Physical Intelligence's unmodified static OpenPI `pi05_libero` checkpoint (`gs://openpi-assets/checkpoints/pi05_libero`, zero dynamic or latency retraining) with DuoRT outperforms both latency-retrained `VLASH` (`+5.5` pts) and official `OpenPI JAX Async` (`+3.1` pts):
+Serving Physical Intelligence's unmodified static OpenPI `pi05_libero` checkpoint (`gs://openpi-assets/checkpoints/pi05_libero`, mirrored as safetensors at [`duort/pi05-libero-static`](https://huggingface.co/duort/pi05-libero-static); zero dynamic or latency retraining) with DuoRT outperforms both latency-retrained `VLASH` (`+5.5` pts) and official `OpenPI JAX Async` (`+3.1` pts):
 
 | System | Dynamic / Latency Retraining | Success (`1,800` Eps) | `0.03 / 0.06 / 0.09 m/s` | Chunk Latency |
 | :--- | :---: | :---: | :---: | :---: |
@@ -18,7 +18,7 @@ Serving Physical Intelligence's unmodified static OpenPI `pi05_libero` checkpoin
 
 ### 1.2 Dynamically Fine-Tuned SOTA: From `1` Robot to `8` Concurrent Robots (`1x RTX 5090`)
 
-**`1` Robot (Single-Stream Ceiling)** — On the dynamically fine-tuned SOTA checkpoint ([`pi05/mixed_ft3000`](https://huggingface.co/rsj2003/libero-dynamic-paper-models/tree/main/pi05/mixed_ft3000)), pure-PyTorch DuoRT (`37.0 ms P50`, `0` underruns) lifts success by **`+34.1` pts** over synchronous PyTorch and matches `OpenPI JAX Async` (`71.5 ms` mean) `1:1` at the `20 Hz` single-robot simulation ceiling across all target speed tiers:
+**`1` Robot (Single-Stream Ceiling)** — On the dynamically fine-tuned SOTA checkpoint ([`pi05/mixed_ft3000`](https://huggingface.co/rsj2003/libero-dynamic-paper-models/tree/main/pi05/mixed_ft3000), safetensors at [`duort/pi05-libero-dynamic-sota`](https://huggingface.co/duort/pi05-libero-dynamic-sota)), pure-PyTorch DuoRT (`37.0 ms P50`, `0` underruns) lifts success by **`+34.1` pts** over synchronous PyTorch and matches `OpenPI JAX Async` (`71.5 ms` mean) `1:1` at the `20 Hz` single-robot simulation ceiling across all target speed tiers:
 
 | Target Speed Tier (`N = 1`) | Synchronous PyTorch (`K = 4`) | `OpenPI JAX Async` (Current SOTA, `10 Hz`) | **DuoRT** |
 | :--- | :---: | :---: | :---: |
@@ -131,15 +131,15 @@ python -m benchmarks.run_suite --model lerobot/smolvla_base --mode colocated --d
 python -m benchmarks.run_suite --model nvidia/GR00T-N1.5-3B --mode custom --slow-devices 0 --fast-devices 1,2,3 --deadline-ms 25 --streams 4,12,24,32,42,48
 python -m benchmarks.run_suite --model lerobot/pi05_base --mode four_gpu_matrix --deadline-ms 30 --streams 4,8,12,16,24,32
 
-# Single-robot 1,800-episode LIBERO-Dynamic on static OpenPI pi05_libero (converted to safetensors)
+# Single-robot 1,800-episode LIBERO-Dynamic on static OpenPI pi05_libero
 python -m benchmarks.eval_libero_dynamic --dyn-repo /path/to/LIBERO-Dynamic \
-  --checkpoint /path/to/pi05_libero_static --suites dynamic --policies duort \
-  --streams 1 --slow-every-steps 2 --fast-every-steps 5 --traj-indices 0,1,2,3,4 \
+  --checkpoint duort/pi05-libero-static --suites dynamic --policies duort \
+  --streams 1 --slow-every-steps 1 --fast-every-steps 5 --traj-indices 0,1,2,3,4 \
   --out-json benchmarks/libero_dynamic_n1_static_1800.json
 
-# 8-robot single-GPU fleet on 1,800-episode LIBERO-Dynamic (rsj2003/libero-dynamic-paper-models: pi05/mixed_ft3000)
+# 8-robot single-GPU fleet on 1,800-episode LIBERO-Dynamic (SOTA pi05/mixed_ft3000)
 python -m benchmarks.eval_libero_dynamic --dyn-repo /path/to/LIBERO-Dynamic \
-  --checkpoint /path/to/pi05_mixed_ft3000 --suites dynamic --policies duort \
+  --checkpoint duort/pi05-libero-dynamic-sota --suites dynamic --policies duort \
   --streams 8 --slow-every-steps 2 --fast-every-steps 4 --traj-indices 0,1,2,3,4 \
   --out-json benchmarks/libero_dynamic_n8_sota_1800.json
 

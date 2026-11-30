@@ -33,8 +33,10 @@ def _load_ext():
         return _duort_C
     except ImportError as e:
         raise ImportError(
-            "duort C++/CUDA extension (_duort_C) is not built. "
-            "Run 'pip install -e . --no-build-isolation' or 'python setup.py build_ext --inplace'."
+            f"Failed to load duort C++/CUDA extension (_duort_C): {e}. "
+            "To build against your local PyTorch/CUDA version, run "
+            "'pip install --force-reinstall --no-deps --no-binary duort --no-build-isolation duort' "
+            "(or 'pip install -e . --no-build-isolation' in a source checkout)."
         ) from e
 
 

@@ -5,6 +5,8 @@ Fast serving engine for System 1 + System 2 robot policies
 </h3>
 
 <p align="center">
+  <a href="https://pypi.org/project/duort/"><img src="https://img.shields.io/pypi/v/duort.svg" alt="PyPI"></a>
+  <a href="https://huggingface.co/duort"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-duort-yellow.svg" alt="Hugging Face"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-green.svg" alt="License"></a>
 </p>
 
@@ -16,9 +18,9 @@ Fast serving engine for System 1 + System 2 robot policies
 
 **DuoRT** is a fast serving engine for dual-system robot policies, supporting mainstream VLAs (`pi05`, `GR00T`, `SmolVLA`) and custom System 1 + System 2 models.
 
-On [`LIBERO-Dynamic`](https://github.com/renshaojie233/LIBERO-Dynamic) (`1x RTX 5090`), DuoRT **beats latency-retrained `VLASH` without retraining**:
+On [`LIBERO-Dynamic`](https://github.com/renshaojie233/LIBERO-Dynamic) (`1x RTX 5090`), serving Physical Intelligence's static [`pi05_libero`](https://github.com/Physical-Intelligence/openpi) with DuoRT **beats latency-retrained `VLASH` without retraining**:
 
-| 1 Robot ([`pi05_libero`](https://github.com/Physical-Intelligence/openpi), Zero Retraining) | Retrained | Success Rate | Mean Latency |
+| 1 Robot ([`duort/pi05-libero-static`](https://huggingface.co/duort/pi05-libero-static), Zero Retraining) | Retrained | Success Rate | Mean Latency |
 | :--- | :---: | :---: | :---: |
 | `LeRobot PyTorch` (Sync / Async) | No | 43.1% / 48.4% | 147 ms |
 | `VLASH` | **Yes** | 55.4% | 104 ms |
@@ -27,7 +29,7 @@ On [`LIBERO-Dynamic`](https://github.com/renshaojie233/LIBERO-Dynamic) (`1x RTX 
 
 On the SOTA [`pi05/mixed_ft3000`](https://huggingface.co/rsj2003/libero-dynamic-paper-models/tree/main/pi05/mixed_ft3000) checkpoint, DuoRT matches native `OpenPI JAX` serving on a single robot (as both easily keep up with the benchmark's 20 Hz control rate)—yet once scaled to 8 concurrent robots on one RTX 5090, `OpenPI JAX` falls behind and collapses while DuoRT holds firm:
 
-| [`pi05/mixed_ft3000`](https://huggingface.co/rsj2003/libero-dynamic-paper-models/tree/main/pi05/mixed_ft3000) serving method | Success Rate | Mean Latency |
+| 8 Robots on 1x RTX 5090 ([`duort/pi05-libero-dynamic-sota`](https://huggingface.co/duort/pi05-libero-dynamic-sota)) | Success Rate | Mean Latency |
 | :--- | :---: | :---: |
 | `OpenPI JAX Async` | 16.1% | 280 ms |
 | **DuoRT** | **52.3% (3.25x)** | **27 ms** |
@@ -49,11 +51,15 @@ For system design and architecture details, see [docs/architecture.md](./docs/ar
 
 ## Getting Started
 
-Install on Linux (`Python >= 3.10`, `PyTorch >= 2.5`, `CUDA >= 12.0`, NVIDIA `SM80+`):
+Install on Linux (`Python 3.10–3.12`, NVIDIA `SM80+`):
 
 ```bash
-git clone https://github.com/duort-project/duort.git && cd duort
-pip install -e ".[all]" --no-build-isolation   # or: docker build -t duort .
+# Prebuilt CUDA 12.8 wheel (PyTorch 2.11+cu128, zero compilation):
+pip install "torch==2.11.*" --index-url https://download.pytorch.org/whl/cu128
+pip install "duort[all]"
+
+# Or install into any existing PyTorch >= 2.5 environment (compiles in ~10s via nvcc):
+pip install "duort[all]" --no-binary duort --no-build-isolation
 ```
 
 Launch an OpenPI-compatible multi-stream policy server or run a standalone GPU benchmark:

@@ -47,13 +47,14 @@ def _load_orbax_pytree_cpu(params_dir: Path) -> Dict[str, Any]:
             raise ValueError(f"Empty key_metadata entry in {meta_file}")
         key_tuples.append(kt)
 
+    ctx = ts.Context({"cache_pool": {"total_bytes_limit": 64 * 1024 * 1024}})
     base_kv_spec = {"driver": "ocdbt", "base": {"driver": "file", "path": str(params_dir.resolve())}}
-    kvs = ts.KvStore.open(base_kv_spec).result()
+    kvs = ts.KvStore.open(base_kv_spec, context=ctx).result()
     probe_prefix = ".".join(key_tuples[0])
     has_zarr3 = kvs.read(f"{probe_prefix}/zarr.json").result().state == "value"
     zarr_driver = "zarr3" if has_zarr3 else "zarr"
 
-    futs = []
+    root: Dict[str, Any] = {}
     for kt in key_tuples:
         ocdbt_path = ".".join(kt)
         spec = {
@@ -64,24 +65,18 @@ def _load_orbax_pytree_cpu(params_dir: Path) -> Dict[str, Any]:
                 "path": ocdbt_path,
             },
         }
-        futs.append((kt, ts.open(spec)))
-
-    read_futs = [(kt, open_fut.result().read()) for kt, open_fut in futs]
-    raw_arrays: Dict[Tuple[str, ...], Any] = {}
-    for kt, rfut in read_futs:
-        arr = np.asarray(rfut.result(), dtype=np.float32)
-        if kt[0] == "params":
-            kt = kt[1:]
-        if kt and kt[-1] == "value":
-            kt = kt[:-1]
-        raw_arrays[kt] = arr
-
-    root: Dict[str, Any] = {}
-    for kt, arr in raw_arrays.items():
+        raw = ts.open(spec, context=ctx).result().read().result()
+        arr_f32 = np.ascontiguousarray(raw, dtype=np.float32)
+        del raw
+        t_bf16 = torch.from_numpy(arr_f32).to(dtype=torch.bfloat16).contiguous()
+        del arr_f32
+        norm_kt = kt[1:] if kt[0] == "params" else kt
+        if norm_kt and norm_kt[-1] == "value":
+            norm_kt = norm_kt[:-1]
         cur = root
-        for part in kt[:-1]:
+        for part in norm_kt[:-1]:
             cur = cur.setdefault(part, {})
-        cur[kt[-1]] = arr
+        cur[norm_kt[-1]] = t_bf16
     return root
 
 
@@ -96,6 +91,10 @@ def _flatten_slash(d: Dict[str, Any], prefix: str = "") -> Dict[str, Any]:
     return out
 
 
+def _own_bf16(t: torch.Tensor) -> torch.Tensor:
+    return t.to(dtype=torch.bfloat16).contiguous().clone()
+
+
 def convert_orbax_pi05_checkpoint(
     orbax_dir: Path,
     cache_root: Path,
@@ -105,7 +104,7 @@ def convert_orbax_pi05_checkpoint(
     num_cameras: int = 3,
 ) -> Path:
     """Converts an OpenPI JAX/Orbax Pi0.5 directory into a cached safetensors checkpoint."""
-    np, _ = _require_orbax_deps(orbax_dir)
+    _require_orbax_deps(orbax_dir)
     from safetensors.torch import save_file
 
     from ..hub import download_hf_file
@@ -138,7 +137,7 @@ def convert_orbax_pi05_checkpoint(
                 f"Orbax checkpoint at {orbax_dir} is a pi0 (non-pi0.5) checkpoint; "
                 "DuoRT's built-in pi05 architecture requires pi0.5 adaRMS weights"
             )
-        pg_flat = _flatten_slash(params["PaliGemma"])
+        pg_flat = _flatten_slash(params.pop("PaliGemma"))
         if "llm/layers/pre_attention_norm_1/Dense_0/kernel" not in pg_flat:
             raise ValueError(
                 f"Orbax checkpoint at {orbax_dir} lacks pi0.5 expert adaRMS layers ('pre_attention_norm_1/Dense_0')"
@@ -148,12 +147,12 @@ def convert_orbax_pi05_checkpoint(
 
         vis_hidden, vis_layers = 1152, 27
         p_vis = "paligemma_with_expert.paligemma.model.vision_tower.vision_model"
-        sd[f"{p_vis}.embeddings.patch_embedding.weight"] = torch.from_numpy(
-            pg_flat.pop("img/embedding/kernel").transpose(3, 2, 0, 1).copy()
+        sd[f"{p_vis}.embeddings.patch_embedding.weight"] = _own_bf16(
+            pg_flat.pop("img/embedding/kernel").permute(3, 2, 0, 1)
         )
-        sd[f"{p_vis}.embeddings.patch_embedding.bias"] = torch.from_numpy(pg_flat.pop("img/embedding/bias").copy())
-        sd[f"{p_vis}.embeddings.position_embedding.weight"] = torch.from_numpy(
-            pg_flat.pop("img/pos_embedding").reshape(-1, vis_hidden).copy()
+        sd[f"{p_vis}.embeddings.patch_embedding.bias"] = _own_bf16(pg_flat.pop("img/embedding/bias"))
+        sd[f"{p_vis}.embeddings.position_embedding.weight"] = _own_bf16(
+            pg_flat.pop("img/pos_embedding").reshape(-1, vis_hidden)
         )
 
         vis_qkv = pg_flat.pop("img/Transformer/encoderblock/MultiHeadDotProductAttention_0/query/kernel")
@@ -175,49 +174,55 @@ def convert_orbax_pi05_checkpoint(
 
         for i in range(vis_layers):
             lp = f"{p_vis}.encoder.layers.{i}"
-            sd[f"{lp}.layer_norm1.weight"] = torch.from_numpy(vis_ln0_s[i].copy())
-            sd[f"{lp}.layer_norm1.bias"] = torch.from_numpy(vis_ln0_b[i].copy())
-            sd[f"{lp}.self_attn.q_proj.weight"] = torch.from_numpy(
-                vis_qkv[i].reshape(vis_hidden, vis_hidden).T.copy()
-            )
-            sd[f"{lp}.self_attn.q_proj.bias"] = torch.from_numpy(vis_qb[i].reshape(vis_hidden).copy())
-            sd[f"{lp}.self_attn.k_proj.weight"] = torch.from_numpy(
-                vis_k[i].reshape(vis_hidden, vis_hidden).T.copy()
-            )
-            sd[f"{lp}.self_attn.k_proj.bias"] = torch.from_numpy(vis_kb[i].reshape(vis_hidden).copy())
-            sd[f"{lp}.self_attn.v_proj.weight"] = torch.from_numpy(
-                vis_v[i].reshape(vis_hidden, vis_hidden).T.copy()
-            )
-            sd[f"{lp}.self_attn.v_proj.bias"] = torch.from_numpy(vis_vb[i].reshape(vis_hidden).copy())
-            sd[f"{lp}.self_attn.out_proj.weight"] = torch.from_numpy(
-                vis_o[i].reshape(vis_hidden, vis_hidden).T.copy()
-            )
-            sd[f"{lp}.self_attn.out_proj.bias"] = torch.from_numpy(vis_ob[i].copy())
-            sd[f"{lp}.layer_norm2.weight"] = torch.from_numpy(vis_ln1_s[i].copy())
-            sd[f"{lp}.layer_norm2.bias"] = torch.from_numpy(vis_ln1_b[i].copy())
-            sd[f"{lp}.mlp.fc1.weight"] = torch.from_numpy(vis_fc1_w[i].T.copy())
-            sd[f"{lp}.mlp.fc1.bias"] = torch.from_numpy(vis_fc1_b[i].copy())
-            sd[f"{lp}.mlp.fc2.weight"] = torch.from_numpy(vis_fc2_w[i].T.copy())
-            sd[f"{lp}.mlp.fc2.bias"] = torch.from_numpy(vis_fc2_b[i].copy())
+            sd[f"{lp}.layer_norm1.weight"] = _own_bf16(vis_ln0_s[i])
+            sd[f"{lp}.layer_norm1.bias"] = _own_bf16(vis_ln0_b[i])
+            sd[f"{lp}.self_attn.q_proj.weight"] = _own_bf16(vis_qkv[i].reshape(vis_hidden, vis_hidden).T)
+            sd[f"{lp}.self_attn.q_proj.bias"] = _own_bf16(vis_qb[i].reshape(vis_hidden))
+            sd[f"{lp}.self_attn.k_proj.weight"] = _own_bf16(vis_k[i].reshape(vis_hidden, vis_hidden).T)
+            sd[f"{lp}.self_attn.k_proj.bias"] = _own_bf16(vis_kb[i].reshape(vis_hidden))
+            sd[f"{lp}.self_attn.v_proj.weight"] = _own_bf16(vis_v[i].reshape(vis_hidden, vis_hidden).T)
+            sd[f"{lp}.self_attn.v_proj.bias"] = _own_bf16(vis_vb[i].reshape(vis_hidden))
+            sd[f"{lp}.self_attn.out_proj.weight"] = _own_bf16(vis_o[i].reshape(vis_hidden, vis_hidden).T)
+            sd[f"{lp}.self_attn.out_proj.bias"] = _own_bf16(vis_ob[i])
+            sd[f"{lp}.layer_norm2.weight"] = _own_bf16(vis_ln1_s[i])
+            sd[f"{lp}.layer_norm2.bias"] = _own_bf16(vis_ln1_b[i])
+            sd[f"{lp}.mlp.fc1.weight"] = _own_bf16(vis_fc1_w[i].T)
+            sd[f"{lp}.mlp.fc1.bias"] = _own_bf16(vis_fc1_b[i])
+            sd[f"{lp}.mlp.fc2.weight"] = _own_bf16(vis_fc2_w[i].T)
+            sd[f"{lp}.mlp.fc2.bias"] = _own_bf16(vis_fc2_b[i])
+        del (
+            vis_qkv,
+            vis_k,
+            vis_v,
+            vis_o,
+            vis_qb,
+            vis_kb,
+            vis_vb,
+            vis_ob,
+            vis_ln0_s,
+            vis_ln0_b,
+            vis_ln1_s,
+            vis_ln1_b,
+            vis_fc1_w,
+            vis_fc1_b,
+            vis_fc2_w,
+            vis_fc2_b,
+        )
 
-        sd[f"{p_vis}.post_layernorm.weight"] = torch.from_numpy(
-            pg_flat.pop("img/Transformer/encoder_norm/scale").copy()
-        )
-        sd[f"{p_vis}.post_layernorm.bias"] = torch.from_numpy(
-            pg_flat.pop("img/Transformer/encoder_norm/bias").copy()
-        )
+        sd[f"{p_vis}.post_layernorm.weight"] = _own_bf16(pg_flat.pop("img/Transformer/encoder_norm/scale"))
+        sd[f"{p_vis}.post_layernorm.bias"] = _own_bf16(pg_flat.pop("img/Transformer/encoder_norm/bias"))
 
         p_mm = "paligemma_with_expert.paligemma.model.multi_modal_projector.linear"
-        sd[f"{p_mm}.weight"] = torch.from_numpy(pg_flat.pop("img/head/kernel").T.copy())
-        sd[f"{p_mm}.bias"] = torch.from_numpy(pg_flat.pop("img/head/bias").copy())
+        sd[f"{p_mm}.weight"] = _own_bf16(pg_flat.pop("img/head/kernel").T)
+        sd[f"{p_mm}.bias"] = _own_bf16(pg_flat.pop("img/head/bias"))
 
         vlm_width, exp_width, num_layers = 2048, 1024, 18
         num_heads, num_kv_heads, head_dim = 8, 1, 256
         p_llm = "paligemma_with_expert.paligemma.model.language_model"
         p_exp = "paligemma_with_expert.gemma_expert.model"
 
-        sd["paligemma_with_expert.paligemma.lm_head.weight"] = torch.from_numpy(
-            pg_flat.pop("llm/embedder/input_embedding").copy()
+        sd["paligemma_with_expert.paligemma.lm_head.weight"] = _own_bf16(
+            pg_flat.pop("llm/embedder/input_embedding")
         )
 
         vlm_in_ln = pg_flat.pop("llm/layers/pre_attention_norm/scale")
@@ -227,6 +232,27 @@ def convert_orbax_pi05_checkpoint(
         vlm_o = pg_flat.pop("llm/layers/attn/attn_vec_einsum/w")
         vlm_gating = pg_flat.pop("llm/layers/mlp/gating_einsum")
         vlm_down = pg_flat.pop("llm/layers/mlp/linear")
+
+        for i in range(num_layers):
+            vl = f"{p_llm}.layers.{i}"
+            sd[f"{vl}.input_layernorm.weight"] = _own_bf16(vlm_in_ln[i])
+            sd[f"{vl}.post_attention_layernorm.weight"] = _own_bf16(vlm_post_ln[i])
+            sd[f"{vl}.self_attn.q_proj.weight"] = _own_bf16(
+                vlm_q[i].permute(0, 2, 1).reshape(num_heads * head_dim, vlm_width)
+            )
+            sd[f"{vl}.self_attn.k_proj.weight"] = _own_bf16(
+                vlm_kv[i, 0].permute(0, 2, 1).reshape(num_kv_heads * head_dim, vlm_width)
+            )
+            sd[f"{vl}.self_attn.v_proj.weight"] = _own_bf16(
+                vlm_kv[i, 1].permute(0, 2, 1).reshape(num_kv_heads * head_dim, vlm_width)
+            )
+            sd[f"{vl}.self_attn.o_proj.weight"] = _own_bf16(
+                vlm_o[i].reshape(num_heads * head_dim, vlm_width).T
+            )
+            sd[f"{vl}.mlp.gate_proj.weight"] = _own_bf16(vlm_gating[i, 0].T)
+            sd[f"{vl}.mlp.up_proj.weight"] = _own_bf16(vlm_gating[i, 1].T)
+            sd[f"{vl}.mlp.down_proj.weight"] = _own_bf16(vlm_down[i].T)
+        del vlm_in_ln, vlm_post_ln, vlm_q, vlm_kv, vlm_o, vlm_gating, vlm_down
 
         exp_ada0_w = pg_flat.pop("llm/layers/pre_attention_norm_1/Dense_0/kernel")
         exp_ada0_b = pg_flat.pop("llm/layers/pre_attention_norm_1/Dense_0/bias")
@@ -239,71 +265,47 @@ def convert_orbax_pi05_checkpoint(
         exp_down = pg_flat.pop("llm/layers/mlp_1/linear")
 
         for i in range(num_layers):
-            vl = f"{p_llm}.layers.{i}"
-            sd[f"{vl}.input_layernorm.weight"] = torch.from_numpy(vlm_in_ln[i].copy())
-            sd[f"{vl}.post_attention_layernorm.weight"] = torch.from_numpy(vlm_post_ln[i].copy())
-            sd[f"{vl}.self_attn.q_proj.weight"] = torch.from_numpy(
-                vlm_q[i].transpose(0, 2, 1).reshape(num_heads * head_dim, vlm_width).copy()
-            )
-            sd[f"{vl}.self_attn.k_proj.weight"] = torch.from_numpy(
-                vlm_kv[i, 0].transpose(0, 2, 1).reshape(num_kv_heads * head_dim, vlm_width).copy()
-            )
-            sd[f"{vl}.self_attn.v_proj.weight"] = torch.from_numpy(
-                vlm_kv[i, 1].transpose(0, 2, 1).reshape(num_kv_heads * head_dim, vlm_width).copy()
-            )
-            sd[f"{vl}.self_attn.o_proj.weight"] = torch.from_numpy(
-                vlm_o[i].reshape(num_heads * head_dim, vlm_width).T.copy()
-            )
-            sd[f"{vl}.mlp.gate_proj.weight"] = torch.from_numpy(vlm_gating[i, 0].T.copy())
-            sd[f"{vl}.mlp.up_proj.weight"] = torch.from_numpy(vlm_gating[i, 1].T.copy())
-            sd[f"{vl}.mlp.down_proj.weight"] = torch.from_numpy(vlm_down[i].T.copy())
-
             el = f"{p_exp}.layers.{i}"
-            sd[f"{el}.input_layernorm.dense.weight"] = torch.from_numpy(exp_ada0_w[i].T.copy())
-            sd[f"{el}.input_layernorm.dense.bias"] = torch.from_numpy(exp_ada0_b[i].copy())
-            sd[f"{el}.post_attention_layernorm.dense.weight"] = torch.from_numpy(exp_ada1_w[i].T.copy())
-            sd[f"{el}.post_attention_layernorm.dense.bias"] = torch.from_numpy(exp_ada1_b[i].copy())
-            sd[f"{el}.self_attn.q_proj.weight"] = torch.from_numpy(
-                exp_q[i].transpose(0, 2, 1).reshape(num_heads * head_dim, exp_width).copy()
+            sd[f"{el}.input_layernorm.dense.weight"] = _own_bf16(exp_ada0_w[i].T)
+            sd[f"{el}.input_layernorm.dense.bias"] = _own_bf16(exp_ada0_b[i])
+            sd[f"{el}.post_attention_layernorm.dense.weight"] = _own_bf16(exp_ada1_w[i].T)
+            sd[f"{el}.post_attention_layernorm.dense.bias"] = _own_bf16(exp_ada1_b[i])
+            sd[f"{el}.self_attn.q_proj.weight"] = _own_bf16(
+                exp_q[i].permute(0, 2, 1).reshape(num_heads * head_dim, exp_width)
             )
-            sd[f"{el}.self_attn.k_proj.weight"] = torch.from_numpy(
-                exp_kv[i, 0].transpose(0, 2, 1).reshape(num_kv_heads * head_dim, exp_width).copy()
+            sd[f"{el}.self_attn.k_proj.weight"] = _own_bf16(
+                exp_kv[i, 0].permute(0, 2, 1).reshape(num_kv_heads * head_dim, exp_width)
             )
-            sd[f"{el}.self_attn.v_proj.weight"] = torch.from_numpy(
-                exp_kv[i, 1].transpose(0, 2, 1).reshape(num_kv_heads * head_dim, exp_width).copy()
+            sd[f"{el}.self_attn.v_proj.weight"] = _own_bf16(
+                exp_kv[i, 1].permute(0, 2, 1).reshape(num_kv_heads * head_dim, exp_width)
             )
-            sd[f"{el}.self_attn.o_proj.weight"] = torch.from_numpy(
-                exp_o[i].reshape(num_heads * head_dim, exp_width).T.copy()
+            sd[f"{el}.self_attn.o_proj.weight"] = _own_bf16(
+                exp_o[i].reshape(num_heads * head_dim, exp_width).T
             )
-            sd[f"{el}.mlp.gate_proj.weight"] = torch.from_numpy(exp_gating[i, 0].T.copy())
-            sd[f"{el}.mlp.up_proj.weight"] = torch.from_numpy(exp_gating[i, 1].T.copy())
-            sd[f"{el}.mlp.down_proj.weight"] = torch.from_numpy(exp_down[i].T.copy())
+            sd[f"{el}.mlp.gate_proj.weight"] = _own_bf16(exp_gating[i, 0].T)
+            sd[f"{el}.mlp.up_proj.weight"] = _own_bf16(exp_gating[i, 1].T)
+            sd[f"{el}.mlp.down_proj.weight"] = _own_bf16(exp_down[i].T)
+        del exp_ada0_w, exp_ada0_b, exp_ada1_w, exp_ada1_b, exp_q, exp_kv, exp_o, exp_gating, exp_down
 
-        sd[f"{p_llm}.norm.weight"] = torch.from_numpy(pg_flat.pop("llm/final_norm/scale").copy())
-        sd[f"{p_exp}.norm.dense.weight"] = torch.from_numpy(pg_flat.pop("llm/final_norm_1/Dense_0/kernel").T.copy())
-        sd[f"{p_exp}.norm.dense.bias"] = torch.from_numpy(pg_flat.pop("llm/final_norm_1/Dense_0/bias").copy())
+        sd[f"{p_llm}.norm.weight"] = _own_bf16(pg_flat.pop("llm/final_norm/scale"))
+        sd[f"{p_exp}.norm.dense.weight"] = _own_bf16(pg_flat.pop("llm/final_norm_1/Dense_0/kernel").T)
+        sd[f"{p_exp}.norm.dense.bias"] = _own_bf16(pg_flat.pop("llm/final_norm_1/Dense_0/bias"))
 
         if pg_flat:
             raise RuntimeError(f"Unconsumed PaliGemma Orbax keys: {sorted(pg_flat.keys())}")
 
-        for proj_k in ("action_in_proj", "action_out_proj", "time_mlp_in", "time_mlp_out"):
-            sd[f"{proj_k}.weight"] = torch.from_numpy(np.asarray(params[proj_k]["kernel"]).T.copy())
-            sd[f"{proj_k}.bias"] = torch.from_numpy(np.asarray(params[proj_k]["bias"]).copy())
-
-        extra_top = set(params.keys()) - {
-            "PaliGemma",
-            "action_in_proj",
-            "action_out_proj",
-            "time_mlp_in",
-            "time_mlp_out",
-        }
+        proj_keys = ("action_in_proj", "action_out_proj", "time_mlp_in", "time_mlp_out")
+        extra_top = set(params.keys()) - set(proj_keys)
         if extra_top:
             raise RuntimeError(f"Unconsumed top-level Orbax keys: {sorted(extra_top)}")
-
-        sd = {k: v.to(dtype=torch.bfloat16).contiguous() for k, v in sd.items()}
-        save_file(sd, str(tmp_dir / "model.safetensors"))
+        for proj_k in proj_keys:
+            sub = params.pop(proj_k)
+            sd[f"{proj_k}.weight"] = _own_bf16(sub["kernel"].T)
+            sd[f"{proj_k}.bias"] = _own_bf16(sub["bias"])
 
         max_action_dim = int(sd["action_out_proj.bias"].numel())
+        save_file(sd, str(tmp_dir / "model.safetensors"))
+        del sd
         state_dim, action_dim = max_action_dim, max_action_dim
         state_norm_mode = "IDENTITY"
         action_norm_mode = "IDENTITY"
