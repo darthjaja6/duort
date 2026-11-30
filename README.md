@@ -133,3 +133,16 @@ Full benchmark tables and reproduction commands → [benchmarks/README.md](./ben
 ## License
 
 Apache-2.0 — see [LICENSE](./LICENSE).
+
+## Citation
+
+If you use DuoRT in your research, please cite:
+
+```bibtex
+@software{duort2026,
+  title  = {{DuoRT}: Fast Serving Engine for {System} 1 + {System} 2 Robot Policies},
+  author = {{DuoRT Team}},
+  url    = {https://github.com/duort-project/duort},
+  year   = {2026}
+}
+```
