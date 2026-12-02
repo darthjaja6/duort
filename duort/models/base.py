@@ -1,9 +1,11 @@
 from __future__ import annotations
 
-import contextlib
+from contextlib import nullcontext
 import copy
 from dataclasses import dataclass, field
+import importlib
 from pathlib import Path
+import pkgutil
 import threading
 from typing import Any, Callable, ContextManager, Dict, List, Optional, Sequence, Set, Tuple, Type, Union
 import weakref
@@ -131,7 +133,7 @@ class SlowBackbone(nn.Module):
 
     def stream_prompt_lock(self, stream_id: int = 0) -> ContextManager[None]:
         if not self._stream_prompt_meta:
-            return contextlib.nullcontext()
+            return nullcontext()
         return _get_stage_stream_lock(self, stream_id)
 
     def _copy_prompt_to_device(
@@ -422,8 +424,53 @@ class DualSystemDeployment:
 
 
 BuilderFn = Callable[..., DualSystemDeployment]
+ConfigMatchFn = Callable[[Dict[str, Any], Optional[Path]], bool]
 CheckpointDetectFn = Callable[[Path], bool]
 CheckpointConvertFn = Callable[[Path, Path], Path]
+
+
+def _import_symbol(target: str) -> Any:
+    if ":" not in target:
+        raise ValueError(f"Expected 'module.path:AttrName' symbol path, got {target!r}")
+    mod_name, attr_name = target.split(":", 1)
+    return getattr(importlib.import_module(mod_name), attr_name)
+
+
+@dataclass
+class _ModelEntry:
+    primary_name: str
+    names: Tuple[str, ...]
+    builder: Union[BuilderFn, str]
+    processor: Union[Type[PolicyProcessor], str, None] = None
+    match: Optional[ConfigMatchFn] = None
+
+    def get_builder(self) -> BuilderFn:
+        if isinstance(self.builder, str):
+            self.builder = _import_symbol(self.builder)
+        return self.builder
+
+    def get_processor(self) -> Optional[Type[PolicyProcessor]]:
+        if isinstance(self.processor, str):
+            self.processor = _import_symbol(self.processor)
+        return self.processor
+
+
+@dataclass
+class _ConverterEntry:
+    key: Any
+    detect_fn: Union[CheckpointDetectFn, str]
+    convert_fn: Union[CheckpointConvertFn, str]
+    root_dir_hints: Tuple[str, ...] = ()
+
+    def detect(self, path: Path) -> bool:
+        if isinstance(self.detect_fn, str):
+            self.detect_fn = _import_symbol(self.detect_fn)
+        return bool(self.detect_fn(path))
+
+    def convert(self, path: Path, cache_root: Path) -> Path:
+        if isinstance(self.convert_fn, str):
+            self.convert_fn = _import_symbol(self.convert_fn)
+        return self.convert_fn(path, cache_root)
 
 
 def deploy_modules(
@@ -487,39 +534,76 @@ def deploy_modules(
 
 
 class ModelRegistry:
-    """Architecture registry mapping checkpoint model_type / architectures to DuoRT builders and processors."""
+    """Architecture registry mapping checkpoint metadata to DuoRT builders and processors."""
 
-    _builders: Dict[str, BuilderFn] = {}
-    _processors: Dict[str, Type[PolicyProcessor]] = {}
-    _converters: List[Tuple[CheckpointDetectFn, CheckpointConvertFn, Tuple[str, ...]]] = []
-    _builtins_loaded: bool = False
+    _entries: List[_ModelEntry] = []
+    _by_name: Dict[str, _ModelEntry] = {}
+    _converters: List[_ConverterEntry] = []
+    _plugins_discovered: bool = False
 
     @classmethod
-    def _ensure_builtin_models_loaded(cls) -> None:
-        if cls._builtins_loaded:
+    def _ensure_plugins_discovered(cls) -> None:
+        if cls._plugins_discovered:
             return
-        cls._builtins_loaded = True
-        from . import gr00t as _gr00t  # noqa: F401
-        from . import pi05 as _pi05  # noqa: F401
-        from . import smolvla as _smolvla  # noqa: F401
+        cls._plugins_discovered = True
+        models_dir = str(Path(__file__).resolve().parent)
+        for info in sorted(pkgutil.iter_modules([models_dir]), key=lambda m: m.name):
+            if info.ispkg and not info.name.startswith("_"):
+                importlib.import_module(f"{__package__}.{info.name}")
+
+    @classmethod
+    def _store_entry(cls, entry: _ModelEntry) -> None:
+        lowered = {n.lower() for n in entry.names}
+        kept: List[_ModelEntry] = []
+        for existing in cls._entries:
+            rem = tuple(n for n in existing.names if n.lower() not in lowered)
+            if rem:
+                existing.names = rem
+                existing.primary_name = rem[0]
+                kept.append(existing)
+        kept.append(entry)
+        cls._entries = kept
+        for k in [k for k in list(cls._by_name) if k.lower() in lowered]:
+            del cls._by_name[k]
+        for name in entry.names:
+            cls._by_name[name] = entry
+            cls._by_name[name.lower()] = entry
+
+    @classmethod
+    def register_plugin(
+        cls,
+        *names: str,
+        builder: Union[BuilderFn, str],
+        processor: Union[Type[PolicyProcessor], str, None] = None,
+        match: Optional[ConfigMatchFn] = None,
+    ) -> None:
+        """Registers a lazy or eager model plugin under ``names`` (and optional ``match(config, ckpt_dir)``)."""
+        if not names:
+            raise ValueError("ModelRegistry.register_plugin requires at least one architecture name")
+        cls._ensure_plugins_discovered()
+        cls._store_entry(
+            _ModelEntry(
+                primary_name=names[0],
+                names=tuple(names),
+                builder=builder,
+                processor=processor,
+                match=match,
+            )
+        )
 
     @classmethod
     def register(
         cls,
         *names: str,
         processor: Optional[Type[PolicyProcessor]] = None,
+        match: Optional[ConfigMatchFn] = None,
     ) -> Callable[[BuilderFn], BuilderFn]:
-        """Registers a model builder (and optional ``PolicyProcessor`` subclass) under ``names``."""
+        """Decorator registering a model builder (and optional ``PolicyProcessor`` / ``match`` hook)."""
         if not names:
             raise ValueError("ModelRegistry.register requires at least one architecture name")
 
         def decorator(fn: BuilderFn) -> BuilderFn:
-            for name in names:
-                cls._builders[name] = fn
-                cls._builders[name.lower()] = fn
-                if processor is not None:
-                    cls._processors[name] = processor
-                    cls._processors[name.lower()] = processor
+            cls.register_plugin(*names, builder=fn, processor=processor, match=match)
             return fn
 
         return decorator
@@ -527,45 +611,48 @@ class ModelRegistry:
     @classmethod
     def register_checkpoint_converter(
         cls,
-        detect_fn: CheckpointDetectFn,
-        convert_fn: CheckpointConvertFn,
+        detect_fn: Union[CheckpointDetectFn, str],
+        convert_fn: Union[CheckpointConvertFn, str],
         *,
         root_dir_hints: Sequence[str] = (),
     ) -> None:
         """Registers an external checkpoint format detector and safetensors converter (e.g. JAX/Orbax)."""
-        entry = (detect_fn, convert_fn, tuple(str(d) for d in root_dir_hints))
-        if all(existing[0] is not detect_fn for existing in cls._converters):
-            cls._converters.append(entry)
+        cls._ensure_plugins_discovered()
+        if all(existing.key != detect_fn for existing in cls._converters):
+            cls._converters.append(
+                _ConverterEntry(
+                    key=detect_fn,
+                    detect_fn=detect_fn,
+                    convert_fn=convert_fn,
+                    root_dir_hints=tuple(str(d) for d in root_dir_hints),
+                )
+            )
 
     @classmethod
     def converter_root_dirs(cls) -> Set[str]:
-        cls._ensure_builtin_models_loaded()
+        cls._ensure_plugins_discovered()
         out: Set[str] = set()
-        for _, _, hints in cls._converters:
-            out.update(hints)
+        for entry in cls._converters:
+            out.update(entry.root_dir_hints)
         return out
 
     @classmethod
     def is_convertible_checkpoint_dir(cls, path: Path) -> bool:
-        cls._ensure_builtin_models_loaded()
-        return any(detect_fn(path) for detect_fn, _, _ in cls._converters)
+        cls._ensure_plugins_discovered()
+        return any(entry.detect(path) for entry in cls._converters)
 
     @classmethod
     def convert_checkpoint_dir(cls, path: Path, cache_root: Path) -> Optional[Path]:
-        cls._ensure_builtin_models_loaded()
-        for detect_fn, convert_fn, _ in cls._converters:
-            if detect_fn(path):
-                return convert_fn(path, cache_root)
+        cls._ensure_plugins_discovered()
+        for entry in cls._converters:
+            if entry.detect(path):
+                return entry.convert(path, cache_root)
         return None
 
     @classmethod
     def list_models(cls) -> List[str]:
-        cls._ensure_builtin_models_loaded()
-        seen: Dict[BuilderFn, str] = {}
-        for k, fn in cls._builders.items():
-            if fn not in seen:
-                seen[fn] = k
-        return sorted(seen.values())
+        cls._ensure_plugins_discovered()
+        return sorted({entry.primary_name for entry in cls._entries})
 
     @classmethod
     def _candidate_keys(cls, config: Dict[str, Any]) -> List[str]:
@@ -582,31 +669,51 @@ class ModelRegistry:
         return candidates
 
     @classmethod
-    def resolve(cls, config: Dict[str, Any]) -> BuilderFn:
-        cls._ensure_builtin_models_loaded()
-        candidates = cls._candidate_keys(config)
-        for cand in candidates:
-            fn = cls._builders.get(cand) or cls._builders.get(cand.lower())
-            if fn is not None:
-                return fn
+    def _resolve_entry(
+        cls,
+        config: Dict[str, Any],
+        ckpt_dir: Optional[Path] = None,
+    ) -> Optional[_ModelEntry]:
+        cls._ensure_plugins_discovered()
+        for cand in cls._candidate_keys(config):
+            entry = cls._by_name.get(cand) or cls._by_name.get(cand.lower())
+            if entry is not None:
+                return entry
 
+        matched = [
+            entry
+            for entry in cls._entries
+            if entry.match is not None and entry.match(config, ckpt_dir)
+        ]
+        if len(matched) > 1:
+            names = [e.primary_name for e in matched]
+            raise ValueError(f"Ambiguous checkpoint matched multiple model plugins: {names}")
+        return matched[0] if matched else None
+
+    @classmethod
+    def resolve(cls, config: Dict[str, Any], ckpt_dir: Optional[Path] = None) -> BuilderFn:
+        entry = cls._resolve_entry(config, ckpt_dir)
+        if entry is not None:
+            return entry.get_builder()
+
+        candidates = cls._candidate_keys(config)
         raise ValueError(
             f"Unsupported dual-system architecture in config.json (candidates={candidates}). "
             f"Registered architectures: {cls.list_models()}"
         )
 
     @classmethod
-    def resolve_processor_cls(cls, config: Dict[str, Any]) -> Optional[Type[PolicyProcessor]]:
-        cls._ensure_builtin_models_loaded()
-        for cand in cls._candidate_keys(config):
-            proc_cls = cls._processors.get(cand) or cls._processors.get(cand.lower())
-            if proc_cls is not None:
-                return proc_cls
-        return None
+    def resolve_processor_cls(
+        cls,
+        config: Dict[str, Any],
+        ckpt_dir: Optional[Path] = None,
+    ) -> Optional[Type[PolicyProcessor]]:
+        entry = cls._resolve_entry(config, ckpt_dir)
+        return entry.get_processor() if entry is not None else None
 
     @classmethod
     def validate_checkpoint_dir(cls, config: Dict[str, Any], ckpt_dir: Path) -> bool:
-        proc_cls = cls.resolve_processor_cls(config)
+        proc_cls = cls.resolve_processor_cls(config, ckpt_dir)
         if proc_cls is None:
             return True
         return bool(proc_cls.validate_checkpoint_dir(config, ckpt_dir))
@@ -620,7 +727,7 @@ class ModelRegistry:
         discrete_state_override: Optional[bool] = None,
         embodiment_tag: Optional[str] = None,
     ) -> PolicyProcessor:
-        cls._ensure_builtin_models_loaded()
+        cls._ensure_plugins_discovered()
         from .hub import resolve_checkpoint
         from .processing import IdentityPolicyProcessor
 
@@ -629,9 +736,9 @@ class ModelRegistry:
             cfg, ckpt_dir = config, cand_dir
         else:
             cfg, ckpt_dir = resolve_checkpoint(model_id_or_path)
-        proc_cls = cls.resolve_processor_cls(cfg)
+        proc_cls = cls.resolve_processor_cls(cfg, ckpt_dir)
         if proc_cls is None:
-            cls.resolve(cfg)
+            cls.resolve(cfg, ckpt_dir)
             return IdentityPolicyProcessor.from_checkpoint(
                 cfg,
                 ckpt_dir,
@@ -657,11 +764,11 @@ class ModelRegistry:
         **model_kwargs: Any,
     ) -> DualSystemDeployment:
         validate_fast_precision(fast_precision)
-        cls._ensure_builtin_models_loaded()
+        cls._ensure_plugins_discovered()
         from .hub import resolve_checkpoint
 
         config, ckpt_dir = resolve_checkpoint(model_id_or_path)
-        builder = cls.resolve(config)
+        builder = cls.resolve(config, ckpt_dir)
         return builder(
             config,
             ckpt_dir,

@@ -9,7 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from ...channel import SemanticStateView, SlowCaptureContext, TemporalChannel, mark_sliceable
-from ..base import DualSystemDeployment, FastHead, ModelRegistry, SlowBackbone, validate_fast_precision
+from ..base import DualSystemDeployment, FastHead, SlowBackbone, validate_fast_precision
 from ..hub import SafetensorLoader, load_hf_tokenizer
 from ..layers import (
     AdaRMSNorm,
@@ -637,7 +637,6 @@ class Pi05FastHead(FastHead):
         return self.forward_with_noise(state, fast_obs, frozen_prefix=frozen_prefix)
 
 
-@ModelRegistry.register("pi05", processor=Pi05Processor)
 def build_pi05(
     config: Dict[str, Any],
     checkpoint_dir: Optional[Path],
