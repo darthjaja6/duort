@@ -358,6 +358,54 @@ PYBIND11_MODULE(_duort_C, m) {
              }
              return std::make_tuple(out, out_dt, slow_tobs);
            })
+      .def(
+           "acquire_read_batch",
+           [](TemporalStateCache& self,
+              int32_t reader_id,
+              const std::vector<int32_t>& stream_ids,
+              const std::vector<int64_t>& t_now_ns,
+              torch::Tensor& d_pt,
+              torch::Tensor& d_sl,
+              torch::Tensor& d_tn) {
+             const int32_t B = static_cast<int32_t>(stream_ids.size());
+             if (!d_pt.is_cuda() || d_pt.get_device() != self.device_id() || !d_pt.is_contiguous() ||
+                 d_pt.scalar_type() != torch::kInt32 || d_pt.dim() != 2 || d_pt.size(0) < B ||
+                 d_pt.size(1) != self.max_pages_per_slot()) {
+               throw std::invalid_argument(
+                   "acquire_read_batch requires contiguous CUDA int32 d_pt of shape [>=B, max_pages_per_slot]");
+             }
+             if (!d_sl.is_cuda() || d_sl.get_device() != self.device_id() || !d_sl.is_contiguous() ||
+                 d_sl.scalar_type() != torch::kInt32 || d_sl.dim() != 1 || d_sl.size(0) < B) {
+               throw std::invalid_argument(
+                   "acquire_read_batch requires contiguous CUDA int32 d_sl of shape [>=B]");
+             }
+             if (!d_tn.is_cuda() || d_tn.get_device() != self.device_id() || !d_tn.is_contiguous() ||
+                 d_tn.scalar_type() != torch::kInt64 || d_tn.dim() != 1 || d_tn.size(0) < B) {
+               throw std::invalid_argument(
+                   "acquire_read_batch requires contiguous CUDA int64 d_tn of shape [>=B]");
+             }
+             c10::cuda::CUDAGuard guard(self.device_id());
+             cudaStream_t st = at::cuda::getCurrentCUDAStream(self.device_id()).stream();
+             int32_t* pt_ptr = d_pt.data_ptr<int32_t>();
+             int32_t* sl_ptr = d_sl.data_ptr<int32_t>();
+             int64_t* tn_ptr = d_tn.data_ptr<int64_t>();
+             std::vector<int64_t> slow_tobs;
+             std::vector<int32_t> pinned;
+             {
+               py::gil_scoped_release release;
+               self.acquire_read_batch(
+                   reader_id, stream_ids, t_now_ns, pt_ptr, sl_ptr, tn_ptr, slow_tobs, pinned, st);
+             }
+             return std::make_pair(slow_tobs, pinned);
+           })
+      .def(
+           "release_read_batch",
+           [](TemporalStateCache& self, int32_t reader_id, const std::vector<int32_t>& pinned_slots) {
+             c10::cuda::CUDAGuard guard(self.device_id());
+             cudaStream_t st = at::cuda::getCurrentCUDAStream(self.device_id()).stream();
+             self.release_read_batch(reader_id, pinned_slots, st);
+           })
+      .def("abort_read_batch", &TemporalStateCache::abort_read_batch)
       .def_property_readonly("k_pool", &TemporalStateCache::k_pool)
       .def_property_readonly("v_pool", &TemporalStateCache::v_pool)
       .def_property_readonly("page_timestamps", &TemporalStateCache::page_timestamps)
@@ -457,6 +505,15 @@ PYBIND11_MODULE(_duort_C, m) {
            py::arg("obs"),
            py::arg("seq_len"),
            py::arg("prompt_row"),
+           py::call_guard<py::gil_scoped_release>())
+      .def(
+           "submit_slow_obs_batch",
+           &TimeAwareScheduler::submit_slow_obs_batch,
+           py::arg("stream_ids"),
+           py::arg("t_obs_ns"),
+           py::arg("obs_batch"),
+           py::arg("seq_lens"),
+           py::arg("prompt_rows"),
            py::call_guard<py::gil_scoped_release>())
       .def("submit_fast_obs", &TimeAwareScheduler::submit_fast_obs, py::call_guard<py::gil_scoped_release>())
       .def("submit_fast_obs_batch", &TimeAwareScheduler::submit_fast_obs_batch, py::call_guard<py::gil_scoped_release>())

@@ -3,15 +3,15 @@ from __future__ import annotations
 import math
 from pathlib import Path
 import re
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from ...channel import SemanticStateView, SlowCaptureContext, TemporalChannel, mark_sliceable
-from ..base import DualSystemDeployment, FastHead, SlowBackbone, validate_fast_precision
-from ..hub import SafetensorLoader, load_hf_tokenizer
+from ..base import DualSystemDeployment, FlowFastHead, SlowBackbone, build_dual_system, validate_fast_precision
+from ..hub import WeightBinder, load_hf_tokenizer
 from ..layers import (
     FP8Linear,
     Qwen3VLVisionTower,
@@ -19,7 +19,6 @@ from ..layers import (
     SigLIPVisionTower,
     apply_rope_cos_sin,
     calibrate_fp8_submodules,
-    capture_slow_calibration_sample,
 )
 from .config import (
     GR00TConfig,
@@ -136,23 +135,18 @@ class Qwen3DecoderLayer(nn.Module):
         self.mlp = mark_sliceable(_Qwen3SlowMLP(cfg, device))
         self.requires_grad_(False)
 
-    def load_weights(self, loader: SafetensorLoader, prefix: str, device: torch.device) -> None:
-        with torch.no_grad():
-            self.attn.input_layernorm.weight.copy_(
-                loader.tensor(f"{prefix}.input_layernorm.weight", device=device)
-            )
-            self.attn.q_norm.weight.copy_(loader.tensor(f"{prefix}.self_attn.q_norm.weight", device=device))
-            self.attn.k_norm.weight.copy_(loader.tensor(f"{prefix}.self_attn.k_norm.weight", device=device))
-            loader.load_linear(self.attn.q_proj, f"{prefix}.self_attn.q_proj", device=device)
-            loader.load_linear(self.attn.k_proj, f"{prefix}.self_attn.k_proj", device=device)
-            loader.load_linear(self.attn.v_proj, f"{prefix}.self_attn.v_proj", device=device)
-            loader.load_linear(self.attn.o_proj, f"{prefix}.self_attn.o_proj", device=device)
-            self.mlp.post_attention_layernorm.weight.copy_(
-                loader.tensor(f"{prefix}.post_attention_layernorm.weight", device=device)
-            )
-            loader.load_linear(self.mlp.gate_proj, f"{prefix}.mlp.gate_proj", device=device)
-            loader.load_linear(self.mlp.up_proj, f"{prefix}.mlp.up_proj", device=device)
-            loader.load_linear(self.mlp.down_proj, f"{prefix}.mlp.down_proj", device=device)
+    def bind_weights(self, binder: WeightBinder) -> None:
+        binder.sub("input_layernorm", self.attn.input_layernorm)
+        binder.sub("self_attn.q_norm", self.attn.q_norm)
+        binder.sub("self_attn.k_norm", self.attn.k_norm)
+        binder.sub("self_attn.q_proj", self.attn.q_proj)
+        binder.sub("self_attn.k_proj", self.attn.k_proj)
+        binder.sub("self_attn.v_proj", self.attn.v_proj)
+        binder.sub("self_attn.o_proj", self.attn.o_proj)
+        binder.sub("post_attention_layernorm", self.mlp.post_attention_layernorm)
+        binder.sub("mlp.gate_proj", self.mlp.gate_proj)
+        binder.sub("mlp.up_proj", self.mlp.up_proj)
+        binder.sub("mlp.down_proj", self.mlp.down_proj)
 
     def forward(self, x: torch.Tensor, rope_cos: torch.Tensor, rope_sin: torch.Tensor) -> torch.Tensor:
         return self.mlp(self.attn(x, rope_cos, rope_sin))
@@ -180,18 +174,15 @@ class VLSelfAttnBlock(nn.Module):
         )
         self.requires_grad_(False)
 
-    def load_weights(self, loader: SafetensorLoader, prefix: str, device: torch.device) -> None:
-        with torch.no_grad():
-            self.norm1.weight.copy_(loader.tensor(f"{prefix}.norm1.weight", device=device))
-            self.norm1.bias.copy_(loader.tensor(f"{prefix}.norm1.bias", device=device))
-            self.norm3.weight.copy_(loader.tensor(f"{prefix}.norm3.weight", device=device))
-            self.norm3.bias.copy_(loader.tensor(f"{prefix}.norm3.bias", device=device))
-            loader.load_linear(self.to_q, f"{prefix}.attn1.to_q", device=device)
-            loader.load_linear(self.to_k, f"{prefix}.attn1.to_k", device=device)
-            loader.load_linear(self.to_v, f"{prefix}.attn1.to_v", device=device)
-            loader.load_linear(self.to_out, f"{prefix}.attn1.to_out.0", device=device)
-            loader.load_linear(self.ff_in, f"{prefix}.ff.net.0.proj", device=device)
-            loader.load_linear(self.ff_out, f"{prefix}.ff.net.2", device=device)
+    def bind_weights(self, binder: WeightBinder) -> None:
+        binder.sub("norm1", self.norm1)
+        binder.sub("norm3", self.norm3)
+        binder.sub("attn1.to_q", self.to_q)
+        binder.sub("attn1.to_k", self.to_k)
+        binder.sub("attn1.to_v", self.to_v)
+        binder.sub("attn1.to_out.0", self.to_out)
+        binder.sub("ff.net.0.proj", self.ff_in)
+        binder.sub("ff.net.2", self.ff_out)
 
     def forward(
         self,
@@ -334,65 +325,50 @@ class GR00TSlowStage(SlowBackbone):
         self._tokenizer: Any = None
         self.requires_grad_(False)
 
-    def load_weights(
-        self,
-        loader: SafetensorLoader,
-        device: Union[str, torch.device],
-        *,
-        embed_weight_cpu: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        dev = torch.device(device)
-        self._checkpoint_dir = loader.ckpt_dir
+    @torch.no_grad()
+    def _update_qwen_boundary_embs(self) -> None:
+        if not self.is_first_stage or self._embed_weight_cpu is None or self.cfg.backbone_type != "qwen3_vl":
+            return
+        dev = self.user_hdr_emb.device
+        hdr_ids = torch.tensor([_QWEN_IM_START_ID, _QWEN_USER_ID, _QWEN_NEWLINE_ID], dtype=torch.long)
+        self.user_hdr_emb.copy_(F.embedding(hdr_ids, self._embed_weight_cpu).unsqueeze(0).to(device=dev))
+        self.vstart_emb.copy_(self._embed_weight_cpu[_QWEN_VISION_START_ID].view(1, 1, -1).to(device=dev))
+        self.vend_emb.copy_(self._embed_weight_cpu[_QWEN_VISION_END_ID].view(1, 1, -1).to(device=dev))
+
+    def bind_weights(self, binder: WeightBinder) -> None:
         is_qwen3_vl = self.cfg.backbone_type == "qwen3_vl"
         llm_root = (
             "backbone.model.model.language_model"
             if is_qwen3_vl
             else "backbone.eagle_model.language_model.model"
         )
-
-        if embed_weight_cpu is None:
-            embed_weight_cpu = loader.tensor(
-                f"{llm_root}.embed_tokens.weight",
-                device="cpu",
-                dtype=torch.bfloat16,
-            )
-
         if self.is_first_stage:
             assert self.vision_tower is not None
+            emb_slot = binder.cpu_tensor(
+                f"{llm_root}.embed_tokens.weight",
+                lambda w: setattr(self, "_embed_weight_cpu", w),
+                dtype=torch.bfloat16,
+                expected_dim1=self.cfg.llm_width,
+            )
             if is_qwen3_vl:
-                assert isinstance(self.vision_tower, Qwen3VLVisionTower)
-                self.vision_tower.load_weights(loader, "backbone.model.model.visual", dev)
-                with torch.no_grad():
-                    hdr_ids = torch.tensor([_QWEN_IM_START_ID, _QWEN_USER_ID, _QWEN_NEWLINE_ID], dtype=torch.long)
-                    self.user_hdr_emb.copy_(F.embedding(hdr_ids, embed_weight_cpu).unsqueeze(0).to(device=dev))
-                    self.vstart_emb.copy_(
-                        embed_weight_cpu[_QWEN_VISION_START_ID].view(1, 1, -1).to(device=dev)
-                    )
-                    self.vend_emb.copy_(
-                        embed_weight_cpu[_QWEN_VISION_END_ID].view(1, 1, -1).to(device=dev)
-                    )
+                binder.post_load(self._update_qwen_boundary_embs, slots=(emb_slot,))
+                binder.sub("backbone.model.model.visual", self.vision_tower)
             else:
-                assert isinstance(self.vision_tower, SigLIPVisionTower) and self.mlp1 is not None
-                self.vision_tower.load_weights(loader, "backbone.eagle_model.vision_model.vision_model", dev)
-                loader.load_linear(self.mlp1, "backbone.eagle_model.mlp1.0", device=dev)
-            self._embed_weight_cpu = embed_weight_cpu
+                assert self.mlp1 is not None
+                binder.sub("backbone.eagle_model.vision_model.vision_model", self.vision_tower)
+                binder.sub("backbone.eagle_model.mlp1.0", self.mlp1)
 
         for local_i, layer in enumerate(self.llm_layers):
-            g_idx = self.layer_start + local_i
-            layer.load_weights(loader, f"{llm_root}.layers.{g_idx}", dev)
+            binder.sub(f"{llm_root}.layers.{self.layer_start + local_i}", layer)
 
         if self.is_last_stage:
             assert self.vl_blocks is not None
-            with torch.no_grad():
-                if self.llm_norm is not None:
-                    self.llm_norm.weight.copy_(loader.tensor(f"{llm_root}.norm.weight", device=dev))
-                if self.vlln is not None:
-                    self.vlln.weight.copy_(loader.tensor("action_head.vlln.weight", device=dev))
-                    self.vlln.bias.copy_(loader.tensor("action_head.vlln.bias", device=dev))
+            if self.llm_norm is not None:
+                binder.sub(f"{llm_root}.norm", self.llm_norm)
+            if self.vlln is not None:
+                binder.sub("action_head.vlln", self.vlln)
             for idx, blk in enumerate(self.vl_blocks):
-                blk.load_weights(loader, f"action_head.vl_self_attention.transformer_blocks.{idx}", dev)
-
-        return embed_weight_cpu
+                binder.sub(f"action_head.vl_self_attention.transformer_blocks.{idx}", blk)
 
     def _get_tokenizer(self):
         if self._tokenizer is None:
@@ -592,11 +568,6 @@ class CategoryLinear(nn.Module):
             requires_grad=False,
         )
 
-    def load_weights(self, loader: SafetensorLoader, prefix: str, device: torch.device) -> None:
-        with torch.no_grad():
-            self.W.copy_(loader.tensor(f"{prefix}.W", device=device))
-            self.b.copy_(loader.tensor(f"{prefix}.b", device=device))
-
     def forward(self, x: torch.Tensor, cat_id: int) -> torch.Tensor:
         return torch.matmul(x, self.W[cat_id]) + self.b[cat_id]
 
@@ -629,32 +600,14 @@ class GR00TDiTBlock(nn.Module):
         self.ff_out = FP8Linear(self.dim * 4, self.dim, bias=True, use_fp8=use_fp8, device=device)
         self.requires_grad_(False)
 
-    def load_weights(self, loader: SafetensorLoader, prefix: str, device: torch.device) -> None:
-        loader.load_linear(self.ada_linear, f"{prefix}.norm1.linear", device=device)
-        self.to_q.set_weight(
-            loader.tensor(f"{prefix}.attn1.to_q.weight", device=device),
-            loader.tensor(f"{prefix}.attn1.to_q.bias", device=device),
-        )
-        self.to_k.set_weight(
-            loader.tensor(f"{prefix}.attn1.to_k.weight", device=device),
-            loader.tensor(f"{prefix}.attn1.to_k.bias", device=device),
-        )
-        self.to_v.set_weight(
-            loader.tensor(f"{prefix}.attn1.to_v.weight", device=device),
-            loader.tensor(f"{prefix}.attn1.to_v.bias", device=device),
-        )
-        self.to_out.set_weight(
-            loader.tensor(f"{prefix}.attn1.to_out.0.weight", device=device),
-            loader.tensor(f"{prefix}.attn1.to_out.0.bias", device=device),
-        )
-        self.ff_in.set_weight(
-            loader.tensor(f"{prefix}.ff.net.0.proj.weight", device=device),
-            loader.tensor(f"{prefix}.ff.net.0.proj.bias", device=device),
-        )
-        self.ff_out.set_weight(
-            loader.tensor(f"{prefix}.ff.net.2.weight", device=device),
-            loader.tensor(f"{prefix}.ff.net.2.bias", device=device),
-        )
+    def bind_weights(self, binder: WeightBinder) -> None:
+        binder.sub("norm1.linear", self.ada_linear)
+        binder.sub("attn1.to_q", self.to_q)
+        binder.sub("attn1.to_k", self.to_k)
+        binder.sub("attn1.to_v", self.to_v)
+        binder.sub("attn1.to_out.0", self.to_out)
+        binder.sub("ff.net.0.proj", self.ff_in)
+        binder.sub("ff.net.2", self.ff_out)
 
     def project_cross_kv(self, vl_embs: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         B, S, _ = vl_embs.shape
@@ -689,8 +642,10 @@ class GR00TDiTBlock(nn.Module):
         return x
 
 
-class GR00TFastHead(FastHead):
+class GR00TFastHead(FlowFastHead):
     """System-1 Cross-Attention DiT / AlternateVL-DiT Action Head for NVIDIA GR00T-N1.5 & N1.7."""
+
+    flow_step_dtype: torch.dtype = torch.bfloat16
 
     def __init__(
         self,
@@ -710,6 +665,8 @@ class GR00TFastHead(FastHead):
         self.max_q_heads = cfg.dit_heads
         self.embodiment_id = cfg.embodiment_id
         self.rtc_conditioning_supported = bool(cfg.rtc_conditioning_supported)
+        self.num_flow_steps = cfg.num_inference_steps
+        self.flow_noise_at_one = False
 
         validate_fast_precision(cfg.fast_precision)
         use_fp8 = cfg.fast_precision == "fp8"
@@ -770,33 +727,24 @@ class GR00TFastHead(FastHead):
         self.register_buffer("base_noise", init_eps.to(device=dev))
         self.requires_grad_(False)
 
-    def load_weights(self, loader: SafetensorLoader, device: Union[str, torch.device]) -> None:
-        dev = torch.device(device)
-        self.state_fc1.load_weights(loader, "action_head.state_encoder.layer1", dev)
-        self.state_fc2.load_weights(loader, "action_head.state_encoder.layer2", dev)
-        self.act_W1.load_weights(loader, "action_head.action_encoder.W1", dev)
-        self.act_W2.load_weights(loader, "action_head.action_encoder.W2", dev)
-        self.act_W3.load_weights(loader, "action_head.action_encoder.W3", dev)
-        self.dec_fc1.load_weights(loader, "action_head.action_decoder.layer1", dev)
-        self.dec_fc2.load_weights(loader, "action_head.action_decoder.layer2", dev)
-
-        with torch.no_grad():
-            if self.future_tokens is not None:
-                self.future_tokens.weight.copy_(loader.tensor("action_head.future_tokens.weight", device=dev))
-            if self.position_embedding is not None:
-                self.position_embedding.weight.copy_(
-                    loader.tensor("action_head.position_embedding.weight", device=dev)
-                )
-        loader.load_linear(
-            self.time_fc1, "action_head.model.timestep_encoder.timestep_embedder.linear_1", device=dev
-        )
-        loader.load_linear(
-            self.time_fc2, "action_head.model.timestep_encoder.timestep_embedder.linear_2", device=dev
-        )
+    def bind_weights(self, binder: WeightBinder) -> None:
+        binder.sub("action_head.state_encoder.layer1", self.state_fc1)
+        binder.sub("action_head.state_encoder.layer2", self.state_fc2)
+        binder.sub("action_head.action_encoder.W1", self.act_W1)
+        binder.sub("action_head.action_encoder.W2", self.act_W2)
+        binder.sub("action_head.action_encoder.W3", self.act_W3)
+        binder.sub("action_head.action_decoder.layer1", self.dec_fc1)
+        binder.sub("action_head.action_decoder.layer2", self.dec_fc2)
+        if self.future_tokens is not None:
+            binder.sub("action_head.future_tokens", self.future_tokens)
+        if self.position_embedding is not None:
+            binder.sub("action_head.position_embedding", self.position_embedding)
+        binder.sub("action_head.model.timestep_encoder.timestep_embedder.linear_1", self.time_fc1)
+        binder.sub("action_head.model.timestep_encoder.timestep_embedder.linear_2", self.time_fc2)
         for idx, blk in enumerate(self.blocks):
-            blk.load_weights(loader, f"action_head.model.transformer_blocks.{idx}", dev)
-        loader.load_linear(self.proj_out_1, "action_head.model.proj_out_1", device=dev)
-        loader.load_linear(self.proj_out_2, "action_head.model.proj_out_2", device=dev)
+            binder.sub(f"action_head.model.transformer_blocks.{idx}", blk)
+        binder.sub("action_head.model.proj_out_1", self.proj_out_1)
+        binder.sub("action_head.model.proj_out_2", self.proj_out_2)
 
     def validate_channel(self, channel: TemporalChannel) -> None:
         if channel.mode != "hidden":
@@ -842,12 +790,20 @@ class GR00TFastHead(FastHead):
         dummy_noise = self.base_noise.expand(B, -1, -1)
         p_len = min(8, self.chunk_size - 1) if self.rtc_conditioning_supported else 0
         dummy_pref = torch.zeros((B, p_len, self.action_dim), dtype=torch.bfloat16, device=device)
-        calibrate_fp8_submodules(
-            self,
-            lambda: self.forward_with_noise(
-                dummy_obs, dummy_vl, dummy_noise, frozen_prefix=dummy_pref, seq_lens=seq_t
-            ),
-        )
+
+        def _cal_pass() -> torch.Tensor:
+            st_tok, fut_tok, c_kvs, c_masks = self._prepare_dit_context(
+                dummy_obs, dummy_vl, seq_lens=seq_t
+            )
+            return self.integrate_flow(
+                lambda x_t, step: self._dit_step_velocity(
+                    x_t, step, st_tok, fut_tok, c_kvs, c_masks
+                ),
+                dummy_noise,
+                frozen_prefix=dummy_pref,
+            )
+
+        calibrate_fp8_submodules(self, _cal_pass)
 
     def _encode_dit_timestep(self, t_disc: int, batch_size: int, device: torch.device) -> torch.Tensor:
         angles = float(t_disc) * self.dit_time_freqs
@@ -871,16 +827,17 @@ class GR00TFastHead(FastHead):
     def _attends_text(self, block_idx: int) -> bool:
         return (block_idx % (2 * self.cfg.attend_text_every_n_blocks)) == 0
 
-    def forward_with_noise(
+    def _prepare_dit_context(
         self,
         fast_obs: torch.Tensor,
         vl_embs: torch.Tensor,
-        noise: torch.Tensor,
-        *,
-        frozen_prefix: Optional[torch.Tensor] = None,
-        prefix_valid: Optional[torch.Tensor] = None,
         seq_lens: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
+    ) -> Tuple[
+        torch.Tensor,
+        Optional[torch.Tensor],
+        List[Optional[Tuple[torch.Tensor, torch.Tensor]]],
+        List[Optional[torch.Tensor]],
+    ]:
         B = fast_obs.size(0)
         cat = self.embodiment_id
         state_tok = self.state_fc2(F.relu(self.state_fc1(fast_obs.unsqueeze(1), cat)), cat)
@@ -928,70 +885,50 @@ class GR00TFastHead(FastHead):
                 else:
                     cross_kvs.append(None)
                     cross_masks.append(None)
+        return state_tok, fut_tok, cross_kvs, cross_masks
 
-        actions = noise.to(torch.bfloat16).clone()
-        num_steps = self.cfg.num_inference_steps
-        dt = 1.0 / float(num_steps)
-        P_len = frozen_prefix.size(1) if frozen_prefix is not None else 0
+    def _dit_step_velocity(
+        self,
+        actions_bf16: torch.Tensor,
+        step: int,
+        state_tok: torch.Tensor,
+        fut_tok: Optional[torch.Tensor],
+        cross_kvs: List[Optional[Tuple[torch.Tensor, torch.Tensor]]],
+        cross_masks: List[Optional[torch.Tensor]],
+    ) -> torch.Tensor:
+        B = actions_bf16.size(0)
+        cat = self.embodiment_id
+        num_steps = int(self.num_flow_steps)
+        t_disc = int((step / float(num_steps)) * self.cfg.num_timestep_buckets)
+        temb = self._encode_dit_timestep(t_disc, B, actions_bf16.device)
+        act_feats = self._encode_actions(actions_bf16, t_disc)
+        h = (
+            torch.cat([state_tok, fut_tok, act_feats], dim=1)
+            if fut_tok is not None
+            else torch.cat([state_tok, act_feats], dim=1)
+        )
+        for idx, blk in enumerate(self.blocks):
+            h = blk(h, temb, cross_kvs[idx], cross_masks[idx])
 
-        for step in range(num_steps):
-            t_disc = int((step / float(num_steps)) * self.cfg.num_timestep_buckets)
-            temb = self._encode_dit_timestep(t_disc, B, actions.device)
-            act_feats = self._encode_actions(actions, t_disc)
-            h = (
-                torch.cat([state_tok, fut_tok, act_feats], dim=1)
-                if fut_tok is not None
-                else torch.cat([state_tok, act_feats], dim=1)
-            )
+        shift, scale = self.proj_out_1(F.silu(temb)).chunk(2, dim=-1)
+        h_norm = (
+            self.norm_out(h.float()) * (1.0 + scale.float().unsqueeze(1)) + shift.float().unsqueeze(1)
+        ).to(torch.bfloat16)
+        out_hid = self.proj_out_2(h_norm[:, -actions_bf16.size(1) :, :])
+        return self.dec_fc2(F.relu(self.dec_fc1(out_hid, cat)), cat)
 
-            for idx, blk in enumerate(self.blocks):
-                h = blk(h, temb, cross_kvs[idx], cross_masks[idx])
-
-            shift, scale = self.proj_out_1(F.silu(temb)).chunk(2, dim=-1)
-            h_norm = (
-                self.norm_out(h.float()) * (1.0 + scale.float().unsqueeze(1)) + shift.float().unsqueeze(1)
-            ).to(torch.bfloat16)
-            out_hid = self.proj_out_2(h_norm[:, -actions.size(1) :, :])
-            vel = self.dec_fc2(F.relu(self.dec_fc1(out_hid, cat)), cat)
-            actions = actions + dt * vel
-
-            if frozen_prefix is not None and P_len > 0:
-                t_next = (step + 1) / float(num_steps)
-                inpaint = ((1.0 - t_next) * noise[:, :P_len].float() + t_next * frozen_prefix.float()).to(
-                    torch.bfloat16
-                )
-                if prefix_valid is not None:
-                    if prefix_valid.ndim != 1 or prefix_valid.size(0) != B:
-                        raise ValueError(
-                            f"prefix_valid must have 1D shape [B={B}], got {tuple(prefix_valid.shape)}"
-                        )
-                    mask = prefix_valid.view(B, *([1] * (inpaint.ndim - 1)))
-                    inpaint = torch.where(mask, inpaint, actions[:, :P_len])
-                actions = torch.cat([inpaint, actions[:, P_len:]], dim=1)
-
-        return actions
-
-    def forward(
+    def prepare_flow_velocity(
         self,
         fast_obs: torch.Tensor,
         state: SemanticStateView,
-        frozen_prefix: torch.Tensor,
-    ) -> torch.Tensor:
-        if fast_obs.ndim != 2 or fast_obs.size(1) != self.cfg.state_dim:
-            raise ValueError(
-                f"GR00TFastHead expects fast_obs of shape (B, {self.cfg.state_dim}), got {tuple(fast_obs.shape)}"
-            )
+    ) -> Callable[[torch.Tensor, int], torch.Tensor]:
         vl_embs, _delta_sec = state.read_hidden()
-        noise = self.base_noise.expand(fast_obs.size(0), -1, -1)
-        out = self.forward_with_noise(
-            fast_obs,
-            vl_embs,
-            noise,
-            frozen_prefix=frozen_prefix,
-            prefix_valid=state.prefix_valid,
-            seq_lens=state.seq_lens,
+        state_tok, fut_tok, cross_kvs, cross_masks = self._prepare_dit_context(
+            fast_obs, vl_embs, seq_lens=state.seq_lens
         )
-        return out[:, : self.chunk_size]
+        return lambda x_t, step: self._dit_step_velocity(
+            x_t, step, state_tok, fut_tok, cross_kvs, cross_masks
+        )
 
 
 def build_gr00t(
@@ -1002,6 +939,8 @@ def build_gr00t(
     fast_devices: Sequence[int],
     fast_precision: str = "bf16",
     prompt: Optional[Union[str, Sequence[int], torch.Tensor]] = None,
+    weights: Optional[Mapping[str, torch.Tensor]] = None,
+    strict_weights: bool = True,
     **model_kwargs: Any,
 ) -> DualSystemDeployment:
     validate_fast_precision(fast_precision)
@@ -1047,126 +986,44 @@ def build_gr00t(
         model_kwargs["prompt_len"] = max(GR00TConfig.prompt_len, req_len)
 
     cfg = GR00TConfig.from_dict(eff_config, fast_precision=fast_precision, **model_kwargs)
-    P = len(slow_devices[0])
-    L = cfg.llm_layers
-    if P > L:
-        raise ValueError(f"Cannot split {L} GR00T Qwen3 layers across {P} pipeline stages")
-
-    eff_prompt = prompt if prompt is not None else "manipulate the object"
-    slow_replicas: List[List[nn.Module]] = []
-    fast_shards: List[FastHead] = []
-
-    if checkpoint_dir is not None:
-        with SafetensorLoader(checkpoint_dir) as loader:
-            embed_cpu: Optional[torch.Tensor] = None
-            for pipe_devs in slow_devices:
-                stages: List[nn.Module] = []
-                for p, dev_id in enumerate(pipe_devs):
-                    lo = (p * L) // P
-                    hi = ((p + 1) * L) // P
-                    stg = GR00TSlowStage(
-                        cfg,
-                        layer_start=lo,
-                        layer_end=hi,
-                        is_first_stage=(p == 0),
-                        is_last_stage=(p == P - 1),
-                        device=f"cuda:{int(dev_id)}",
-                    )
-                    embed_cpu = stg.load_weights(loader, f"cuda:{int(dev_id)}", embed_weight_cpu=embed_cpu)
-                    if p == 0:
-                        stg.set_prompt(eff_prompt)
-                    stg.eval()
-                    stages.append(stg)
-                slow_replicas.append(stages)
-
-            ch_cal = slow_replicas[0][0].channel  # type: ignore[attr-defined]
-            cal_seq_len = slow_replicas[0][0].get_stream_prompt_meta(0)[0]  # type: ignore[attr-defined]
-            sample_hidden = (
-                capture_slow_calibration_sample(
-                    slow_replicas[0], ch_cal, (cfg.num_cameras, 3, cfg.image_size, cfg.image_size)
-                )[1]
-                if fast_precision == "fp8"
-                else None
-            )
-            for dev_id in fast_devices:
-                f_dev = torch.device(f"cuda:{int(dev_id)}")
-                head = GR00TFastHead(cfg, device=f_dev)
-                head.load_weights(loader, f_dev)
-                head.eval()
-                head.calibrate_fp8(ch_cal, f_dev, sample_hidden=sample_hidden, sample_seq_len=cal_seq_len)
-                fast_shards.append(head)
-
-            if cfg.backbone_type == "qwen3_vl":
-                loader.verify_all_consumed(
-                    ignore_keys=(
-                        "backbone.model.lm_head.weight",
-                        "backbone.model.model.language_model.norm.weight",
-                    ),
-                    ignore_prefixes=tuple(
-                        f"backbone.model.model.language_model.layers.{i}."
-                        for i in range(cfg.llm_layers, 64)
-                    ),
-                )
-            else:
-                loader.verify_all_consumed(
-                    ignore_keys=("backbone.eagle_model.language_model.lm_head.weight",),
-                    ignore_prefixes=(
-                        "backbone.eagle_model.vision_model.vision_model.head.",
-                        *(
-                            f"backbone.eagle_model.language_model.model.layers.{i}."
-                            for i in range(cfg.llm_layers, 64)
-                        ),
-                    ),
-                )
-    else:
-        for pipe_devs in slow_devices:
-            stages = []
-            for p, dev_id in enumerate(pipe_devs):
-                lo = (p * L) // P
-                hi = ((p + 1) * L) // P
-                stg = GR00TSlowStage(
-                    cfg,
-                    layer_start=lo,
-                    layer_end=hi,
-                    is_first_stage=(p == 0),
-                    is_last_stage=(p == P - 1),
-                    device=f"cuda:{int(dev_id)}",
-                )
-                if p == 0 and prompt is not None:
-                    stg.set_prompt(prompt)
-                stg.eval()
-                stages.append(stg)
-            slow_replicas.append(stages)
-
-        ch_cal = slow_replicas[0][0].channel  # type: ignore[attr-defined]
-        cal_seq_len = slow_replicas[0][0].get_stream_prompt_meta(0)[0]  # type: ignore[attr-defined]
-        sample_hidden = (
-            capture_slow_calibration_sample(
-                slow_replicas[0], ch_cal, (cfg.num_cameras, 3, cfg.image_size, cfg.image_size)
-            )[1]
-            if fast_precision == "fp8"
-            else None
+    if cfg.backbone_type == "qwen3_vl":
+        ign_keys: Tuple[str, ...] = (
+            "backbone.model.lm_head.weight",
+            "backbone.model.model.language_model.norm.weight",
         )
-        for dev_id in fast_devices:
-            f_dev = torch.device(f"cuda:{int(dev_id)}")
-            head = GR00TFastHead(cfg, device=f_dev)
-            head.eval()
-            head.calibrate_fp8(ch_cal, f_dev, sample_hidden=sample_hidden, sample_seq_len=cal_seq_len)
-            fast_shards.append(head)
+        ign_prefixes: Tuple[str, ...] = tuple(
+            f"backbone.model.model.language_model.layers.{i}."
+            for i in range(cfg.llm_layers, 64)
+        )
+    else:
+        ign_keys = ("backbone.eagle_model.language_model.lm_head.weight",)
+        ign_prefixes = (
+            "backbone.eagle_model.vision_model.vision_model.head.",
+            *(
+                f"backbone.eagle_model.language_model.model.layers.{i}."
+                for i in range(cfg.llm_layers, 64)
+            ),
+        )
 
-    ch = slow_replicas[0][0].channel  # type: ignore[attr-defined]
-    n_fut = cfg.num_future_tokens if cfg.use_future_tokens else 0
-    return DualSystemDeployment(
-        channel=ch,
-        slow_replicas=slow_replicas,
-        fast_shards=fast_shards,
-        action_dim=cfg.action_dim,
-        chunk_size=cfg.chunk_size,
-        slow_obs_shape=(cfg.num_cameras, 3, cfg.image_size, cfg.image_size),
-        fast_obs_shape=(cfg.state_dim,),
-        fast_obs_is_noise=bool(fast_shards[0].fast_obs_is_noise),
-        rtc_conditioning_supported=bool(fast_shards[0].rtc_conditioning_supported),
-        step_dt_ms=fast_shards[0].resolve_step_dt_ms(),
-        max_q_len=max(64, 1 + n_fut + fast_shards[0].dit_chunk_size),
-        max_q_heads=cfg.dit_heads,
+    return build_dual_system(
+        num_slow_layers=cfg.llm_layers,
+        make_slow_stage=lambda lo, hi, is_first, is_last, dev: GR00TSlowStage(
+            cfg,
+            layer_start=lo,
+            layer_end=hi,
+            is_first_stage=is_first,
+            is_last_stage=is_last,
+            device=dev,
+        ),
+        make_fast_head=lambda dev, _init_w: GR00TFastHead(cfg, device=dev),
+        checkpoint_dir=checkpoint_dir,
+        weights=weights,
+        strict_weights=strict_weights,
+        slow_devices=slow_devices,
+        fast_devices=fast_devices,
+        fast_precision=fast_precision,
+        prompt=prompt,
+        model_name="GR00T Qwen3",
+        ignore_weight_keys=ign_keys,
+        ignore_weight_prefixes=ign_prefixes,
     )

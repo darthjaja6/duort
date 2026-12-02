@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -11,8 +11,8 @@ import triton
 import triton.language as tl
 
 from ...channel import SemanticStateView, SlowCaptureContext, TemporalChannel, mark_sliceable
-from ..base import DualSystemDeployment, FastHead, SlowBackbone, validate_fast_precision
-from ..hub import SafetensorLoader, load_hf_tokenizer
+from ..base import DualSystemDeployment, FlowFastHead, SlowBackbone, build_dual_system, validate_fast_precision
+from ..hub import WeightBinder, load_hf_tokenizer, peek_checkpoint_keys
 from ..layers import (
     FP8Linear,
     Qwen3VLVisionTower,
@@ -20,7 +20,6 @@ from ..layers import (
     apply_rope_1d,
     apply_rope_cos_sin,
     calibrate_fp8_submodules,
-    capture_slow_calibration_sample,
     merge_attention_lse,
     require_fp8_device,
     sinusoidal_time_embedding,
@@ -103,8 +102,12 @@ def _build_lingbot_slow_mrope_cos_sin(
 
 def _pool_align_tokens(tokens: torch.Tensor, num_task_tokens: int) -> torch.Tensor:
     """Pools ``[num_backbone_tokens, width]`` -> ``[num_task_tokens, width]`` per ``_get_align_tokens``."""
+    if tokens.ndim != 2 or tokens.size(0) < num_task_tokens or tokens.size(0) % num_task_tokens != 0:
+        raise ValueError(
+            f"Expected 2D align tokens with dim0 divisible by {num_task_tokens}, got {tuple(tokens.shape)}"
+        )
     f = tokens.float()
-    return f.view(num_task_tokens, f.size(0) // num_task_tokens, f.size(1)).mean(dim=1)
+    return f.reshape(num_task_tokens, f.size(0) // num_task_tokens, f.size(1)).mean(dim=1)
 
 
 class _Qwen3VLSlowAttn(nn.Module):
@@ -186,23 +189,18 @@ class Qwen3VLDecoderLayer(nn.Module):
         self.mlp = mark_sliceable(_Qwen3VLSlowMLP(cfg, device))
         self.requires_grad_(False)
 
-    def load_weights(self, loader: SafetensorLoader, prefix: str, device: torch.device) -> None:
-        with torch.no_grad():
-            self.attn.input_layernorm.weight.copy_(
-                loader.tensor(f"{prefix}.input_layernorm.weight", device=device)
-            )
-            self.attn.q_norm.weight.copy_(loader.tensor(f"{prefix}.self_attn.q_norm.weight", device=device))
-            self.attn.k_norm.weight.copy_(loader.tensor(f"{prefix}.self_attn.k_norm.weight", device=device))
-            loader.load_linear(self.attn.q_proj, f"{prefix}.self_attn.q_proj", device=device)
-            loader.load_linear(self.attn.k_proj, f"{prefix}.self_attn.k_proj", device=device)
-            loader.load_linear(self.attn.v_proj, f"{prefix}.self_attn.v_proj", device=device)
-            loader.load_linear(self.attn.o_proj, f"{prefix}.self_attn.o_proj", device=device)
-            self.mlp.post_attention_layernorm.weight.copy_(
-                loader.tensor(f"{prefix}.post_attention_layernorm.weight", device=device)
-            )
-            loader.load_linear(self.mlp.gate_proj, f"{prefix}.mlp.gate_proj", device=device)
-            loader.load_linear(self.mlp.up_proj, f"{prefix}.mlp.up_proj", device=device)
-            loader.load_linear(self.mlp.down_proj, f"{prefix}.mlp.down_proj", device=device)
+    def bind_weights(self, binder: WeightBinder) -> None:
+        binder.sub("input_layernorm", self.attn.input_layernorm)
+        binder.sub("self_attn.q_norm", self.attn.q_norm)
+        binder.sub("self_attn.k_norm", self.attn.k_norm)
+        binder.sub("self_attn.q_proj", self.attn.q_proj)
+        binder.sub("self_attn.k_proj", self.attn.k_proj)
+        binder.sub("self_attn.v_proj", self.attn.v_proj)
+        binder.sub("self_attn.o_proj", self.attn.o_proj)
+        binder.sub("post_attention_layernorm", self.mlp.post_attention_layernorm)
+        binder.sub("mlp.gate_proj", self.mlp.gate_proj)
+        binder.sub("mlp.up_proj", self.mlp.up_proj)
+        binder.sub("mlp.down_proj", self.mlp.down_proj)
 
     def forward(
         self,
@@ -305,102 +303,149 @@ class LingBotSlowStage(SlowBackbone):
             if is_first_stage and cfg.total_task_query_tokens > 0
             else None
         )
+        self._task_query_raw_cpu: Dict[str, torch.Tensor] = (
+            {
+                "depth_align_embs": torch.zeros((cfg.num_task_tokens, cfg.vlm_width), dtype=torch.float32),
+                "current_video_align_embs": torch.zeros((cfg.num_task_tokens, cfg.vlm_width), dtype=torch.float32),
+                "current_shared_task_proj.weight": torch.zeros((cfg.vlm_width, 2 * cfg.vlm_width), dtype=torch.float32),
+                "current_shared_task_proj.bias": torch.zeros((cfg.vlm_width,), dtype=torch.float32),
+                "future_video_align_embs": torch.zeros((cfg.num_task_tokens, cfg.vlm_width), dtype=torch.float32),
+                "future_depth_align_embs": torch.zeros((cfg.num_task_tokens, cfg.vlm_width), dtype=torch.float32),
+                "future_shared_task_proj.weight": torch.zeros((cfg.vlm_width, 2 * cfg.vlm_width), dtype=torch.float32),
+                "future_shared_task_proj.bias": torch.zeros((cfg.vlm_width,), dtype=torch.float32),
+            }
+            if is_first_stage and cfg.use_depth_align and cfg.num_task_tokens > 0
+            else {}
+        )
         self._checkpoint_dir: Optional[Path] = None
         self._tokenizer: Any = None
         self.requires_grad_(False)
 
-    def _load_static_task_queries(self, loader: SafetensorLoader, m_prefix: str) -> torch.Tensor:
-        """Precomputes the static perceptual query embeddings appended after valid language tokens."""
-        n_task = self.cfg.num_task_tokens
-        cur_depth = _pool_align_tokens(
-            loader.tensor(f"{m_prefix}depth_align_embs", device="cpu", dtype=torch.float32),
-            n_task,
-        )
+    def _configured_task_query_keys(self) -> List[str]:
+        tq_keys: List[str] = ["depth_align_embs"]
         if self.cfg.use_future_video and self.cfg.use_current_shared_task_proj:
-            cur_vid = _pool_align_tokens(
-                loader.tensor(f"{m_prefix}current_video_align_embs", device="cpu", dtype=torch.float32),
-                n_task,
+            tq_keys.extend(
+                (
+                    "current_video_align_embs",
+                    "current_shared_task_proj.weight",
+                    "current_shared_task_proj.bias",
+                )
             )
-            w_cur = loader.tensor(f"{m_prefix}current_shared_task_proj.weight", device="cpu", dtype=torch.float32)
-            b_cur = loader.tensor(f"{m_prefix}current_shared_task_proj.bias", device="cpu", dtype=torch.float32)
-            cur_task = F.linear(torch.cat([cur_depth, cur_vid], dim=-1), w_cur, b_cur)
-        else:
-            cur_task = cur_depth
-
-        segs: List[torch.Tensor] = [cur_task]
         if self.cfg.use_future_video and not self.cfg.share_future_depth_query:
-            fut_vid_only = _pool_align_tokens(
-                loader.tensor(f"{m_prefix}future_video_align_embs", device="cpu", dtype=torch.float32),
-                n_task,
-            )
-            segs.append(fut_vid_only)
-
+            tq_keys.append("future_video_align_embs")
         if self.cfg.use_future_depth:
-            fut_depth = _pool_align_tokens(
-                loader.tensor(f"{m_prefix}future_depth_align_embs", device="cpu", dtype=torch.float32),
-                n_task,
-            )
+            tq_keys.append("future_depth_align_embs")
             if (
                 self.cfg.use_future_video
                 and self.cfg.share_future_depth_query
                 and self.cfg.use_shared_future_task_proj
             ):
-                fut_vid = _pool_align_tokens(
-                    loader.tensor(f"{m_prefix}future_video_align_embs", device="cpu", dtype=torch.float32),
-                    n_task,
+                tq_keys.extend(
+                    (
+                        "future_video_align_embs",
+                        "future_shared_task_proj.weight",
+                        "future_shared_task_proj.bias",
+                    )
                 )
-                w_fut = loader.tensor(f"{m_prefix}future_shared_task_proj.weight", device="cpu", dtype=torch.float32)
-                b_fut = loader.tensor(f"{m_prefix}future_shared_task_proj.bias", device="cpu", dtype=torch.float32)
-                fut_task = F.linear(torch.cat([fut_depth, fut_vid], dim=-1), w_fut, b_fut)
+        return list(dict.fromkeys(tq_keys))
+
+    @torch.no_grad()
+    def _update_vision_boundary_embs(self) -> None:
+        if not self.is_first_stage or self._embed_weight_cpu is None:
+            return
+        dev = self.vstart_emb.device
+        self.vstart_emb.copy_(self._embed_weight_cpu[_QWEN_VISION_START_ID].view(1, 1, -1).to(device=dev))
+        self.vend_emb.copy_(self._embed_weight_cpu[_QWEN_VISION_END_ID].view(1, 1, -1).to(device=dev))
+
+    @torch.no_grad()
+    def _recompute_task_queries(self) -> None:
+        """Recomputes static perceptual query embeddings from ``_task_query_raw_cpu``."""
+        if not self.is_first_stage or not self.cfg.use_depth_align or self.cfg.num_task_tokens <= 0:
+            return
+        raw = self._task_query_raw_cpu
+        cur_depth = raw["depth_align_embs"]
+        if self.cfg.use_future_video and self.cfg.use_current_shared_task_proj:
+            cur_task = F.linear(
+                torch.cat([cur_depth, raw["current_video_align_embs"]], dim=-1),
+                raw["current_shared_task_proj.weight"],
+                raw["current_shared_task_proj.bias"],
+            )
+        else:
+            cur_task = cur_depth
+
+        segs: List[torch.Tensor] = [cur_task]
+        if self.cfg.use_future_video and not self.cfg.share_future_depth_query:
+            segs.append(raw["future_video_align_embs"])
+
+        if self.cfg.use_future_depth:
+            fut_depth = raw["future_depth_align_embs"]
+            if (
+                self.cfg.use_future_video
+                and self.cfg.share_future_depth_query
+                and self.cfg.use_shared_future_task_proj
+            ):
+                fut_task = F.linear(
+                    torch.cat([fut_depth, raw["future_video_align_embs"]], dim=-1),
+                    raw["future_shared_task_proj.weight"],
+                    raw["future_shared_task_proj.bias"],
+                )
             else:
                 fut_task = fut_depth
             segs.append(fut_task)
 
-        return torch.cat(segs, dim=0).to(dtype=torch.bfloat16).contiguous()
+        task_q = torch.cat(segs, dim=0).to(dtype=torch.bfloat16).contiguous()
+        self._task_query_cpu = task_q
+        if self.task_query_embs.numel() > 0:
+            self.task_query_embs.copy_(task_q.to(device=self.task_query_embs.device))
 
-    def load_weights(
-        self,
-        loader: SafetensorLoader,
-        device: Union[str, torch.device],
-        *,
-        embed_weight_cpu: Optional[torch.Tensor] = None,
-        task_query_cpu: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-        dev = torch.device(device)
-        self._checkpoint_dir = loader.ckpt_dir
-        m_prefix = "model." if loader.has("model.action_in_proj.weight") else ""
-        q_root = f"{m_prefix}qwenvl_with_expert.qwenvl.model"
-
-        if embed_weight_cpu is None:
-            embed_weight_cpu = loader.tensor(
-                f"{q_root}.language_model.embed_tokens.weight",
-                device="cpu",
-                dtype=torch.bfloat16,
-            )
-        if task_query_cpu is None and self.cfg.use_depth_align:
-            task_query_cpu = self._load_static_task_queries(loader, m_prefix)
-
+    def bind_weights(self, binder: WeightBinder) -> None:
+        q_root = "qwenvl_with_expert.qwenvl.model"
         if self.is_first_stage:
             assert self.vision_tower is not None
-            self.vision_tower.load_weights(loader, f"{q_root}.visual", dev)
-            with torch.no_grad():
-                self.vstart_emb.copy_(embed_weight_cpu[_QWEN_VISION_START_ID].view(1, 1, -1).to(device=dev))
-                self.vend_emb.copy_(embed_weight_cpu[_QWEN_VISION_END_ID].view(1, 1, -1).to(device=dev))
-                if task_query_cpu is not None and self.task_query_embs.numel() > 0:
-                    self.task_query_embs.copy_(task_query_cpu.to(device=dev))
-            self._embed_weight_cpu = embed_weight_cpu
-            self._task_query_cpu = task_query_cpu
+            emb_slot = binder.cpu_tensor(
+                f"{q_root}.language_model.embed_tokens.weight",
+                lambda w: setattr(self, "_embed_weight_cpu", w),
+                dtype=torch.bfloat16,
+                expected_dim1=self.cfg.vlm_width,
+            )
+            binder.post_load(self._update_vision_boundary_embs, slots=(emb_slot,))
+            binder.sub(f"{q_root}.visual", self.vision_tower)
+
+            if self.cfg.use_depth_align and self.cfg.num_task_tokens > 0:
+                n_task = self.cfg.num_task_tokens
+                w_dim = self.cfg.vlm_width
+                tq_slots: List[int] = []
+                for sk in self._configured_task_query_keys():
+                    if sk.endswith(".weight"):
+                        slot = binder.cpu_tensor(
+                            sk,
+                            lambda w, k=sk: self._task_query_raw_cpu.__setitem__(k, w),
+                            dtype=torch.float32,
+                            expected_shape=(w_dim, 2 * w_dim),
+                        )
+                    elif sk.endswith(".bias"):
+                        slot = binder.cpu_tensor(
+                            sk,
+                            lambda w, k=sk: self._task_query_raw_cpu.__setitem__(k, w),
+                            dtype=torch.float32,
+                            expected_shape=(w_dim,),
+                        )
+                    else:
+                        slot = binder.cpu_tensor(
+                            sk,
+                            lambda w, k=sk: self._task_query_raw_cpu.__setitem__(k, w),
+                            dtype=torch.float32,
+                            expected_shape=(n_task, w_dim),
+                            transform=lambda t, n=n_task: _pool_align_tokens(t, n),
+                        )
+                    tq_slots.append(slot)
+                binder.post_load(self._recompute_task_queries, slots=tq_slots)
 
         for local_i, layer in enumerate(self.layers):
-            g_idx = self.layer_start + local_i
-            layer.load_weights(loader, f"{q_root}.language_model.layers.{g_idx}", dev)
+            binder.sub(f"{q_root}.language_model.layers.{self.layer_start + local_i}", layer)
 
         if self.is_last_stage and self.final_norm is not None:
-            with torch.no_grad():
-                self.final_norm.weight.copy_(
-                    loader.tensor(f"{q_root}.language_model.norm.weight", device=dev)
-                )
-        return embed_weight_cpu, task_query_cpu
+            binder.sub(f"{q_root}.language_model.norm", self.final_norm)
 
     def _get_tokenizer(self):
         if self._tokenizer is None:
@@ -563,6 +608,7 @@ class LingBotSlowStage(SlowBackbone):
                     stg.task_query_embs.copy_(self.task_query_embs.to(device=dev))
                     stg._embed_weight_cpu = self._embed_weight_cpu
                     stg._task_query_cpu = self._task_query_cpu
+                    stg._task_query_raw_cpu = {k: v.clone() for k, v in self._task_query_raw_cpu.items()}
                     stg._checkpoint_dir = self._checkpoint_dir
                     stg._tokenizer = self._tokenizer
                 for idx_local in range(hi - lo):
@@ -606,6 +652,11 @@ class _F32Linear(nn.Module):
         else:
             self.register_buffer("bias", None)
 
+    def bind_weights(self, binder: WeightBinder) -> None:
+        binder.param("weight", self.weight)
+        if self.bias is not None:
+            binder.param("bias", self.bias)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return F.linear(x, self.weight, self.bias)
 
@@ -629,11 +680,10 @@ class LingBotAdaRMSNorm(nn.Module):
         self.beta = _F32Linear(cond_dim, dim, bias=True, device=device, zero_init=True)
         self.requires_grad_(False)
 
-    def load_weights(self, loader: SafetensorLoader, prefix: str, device: torch.device) -> None:
-        with torch.no_grad():
-            self.weight.copy_(loader.tensor(f"{prefix}.weight", device=device, dtype=torch.float32))
-        loader.load_linear(self.gamma, f"{prefix}.gamma", device=device, dtype=torch.float32)  # type: ignore[arg-type]
-        loader.load_linear(self.beta, f"{prefix}.beta", device=device, dtype=torch.float32)  # type: ignore[arg-type]
+    def bind_weights(self, binder: WeightBinder) -> None:
+        binder.param("weight", self.weight)
+        binder.sub("gamma", self.gamma)
+        binder.sub("beta", self.beta)
 
     def forward(self, x: torch.Tensor, cond_f32: torch.Tensor) -> torch.Tensor:
         x_f = x.float()
@@ -835,22 +885,23 @@ def _schedule_moe_tiles(
     padded_pair = torch.full((max_tiles * _MOE_BLOCK_M,), -1, dtype=torch.int32, device=top_idx.device)
     tile_expert = torch.empty((max_tiles,), dtype=torch.int32, device=top_idx.device)
 
-    _scatter_moe_pairs_kernel[(triton.cdiv(M_total, 256),)](
-        sorted_exp,
-        order,
-        raw_starts,
-        tile_starts,
-        padded_pair,
-        M_total,
-        BLOCK_M=_MOE_BLOCK_M,
-    )
-    _assign_moe_tile_experts_kernel[(triton.cdiv(max_tiles, 64),)](
-        tile_starts,
-        tiles_per_e,
-        tile_expert,
-        max_tiles,
-        E=num_experts,
-    )
+    with torch.cuda.device(top_idx.device):
+        _scatter_moe_pairs_kernel[(triton.cdiv(M_total, 256),)](
+            sorted_exp,
+            order,
+            raw_starts,
+            tile_starts,
+            padded_pair,
+            M_total,
+            BLOCK_M=_MOE_BLOCK_M,
+        )
+        _assign_moe_tile_experts_kernel[(triton.cdiv(max_tiles, 64),)](
+            tile_starts,
+            tiles_per_e,
+            tile_expert,
+            max_tiles,
+            E=num_experts,
+        )
     return padded_pair, tile_expert, M_total, max_tiles
 
 
@@ -874,43 +925,44 @@ def _routed_moe_bf16_impl(
     block_n_up = 128 if I >= 128 else 64
     block_n_dn = 128 if D >= 128 else 64
 
-    _moe_gemm_up_kernel[(max_tiles, triton.cdiv(I, block_n_up))](
-        h_flat,
-        gate_up_weight,
-        dummy_scale,
-        dummy_scale,
-        dummy_scale,
-        tile_expert,
-        padded_pair,
-        out_act,
-        D=D,
-        I=I,
-        TOP_K=K,
-        BLOCK_M=_MOE_BLOCK_M,
-        BLOCK_N=block_n_up,
-        BLOCK_K=64,
-        USE_FP8=False,
-        num_warps=4,
-        num_stages=3,
-    )
-    _moe_gemm_down_kernel[(max_tiles, triton.cdiv(D, block_n_dn))](
-        out_act,
-        down_weight,
-        dummy_scale,
-        dummy_scale,
-        w_flat,
-        tile_expert,
-        padded_pair,
-        out_pair,
-        D=D,
-        I=I,
-        BLOCK_M=_MOE_BLOCK_M,
-        BLOCK_N=block_n_dn,
-        BLOCK_K=64,
-        USE_FP8=False,
-        num_warps=4,
-        num_stages=3,
-    )
+    with torch.cuda.device(h_flat.device):
+        _moe_gemm_up_kernel[(max_tiles, triton.cdiv(I, block_n_up))](
+            h_flat,
+            gate_up_weight,
+            dummy_scale,
+            dummy_scale,
+            dummy_scale,
+            tile_expert,
+            padded_pair,
+            out_act,
+            D=D,
+            I=I,
+            TOP_K=K,
+            BLOCK_M=_MOE_BLOCK_M,
+            BLOCK_N=block_n_up,
+            BLOCK_K=64,
+            USE_FP8=False,
+            num_warps=4,
+            num_stages=3,
+        )
+        _moe_gemm_down_kernel[(max_tiles, triton.cdiv(D, block_n_dn))](
+            out_act,
+            down_weight,
+            dummy_scale,
+            dummy_scale,
+            w_flat,
+            tile_expert,
+            padded_pair,
+            out_pair,
+            D=D,
+            I=I,
+            BLOCK_M=_MOE_BLOCK_M,
+            BLOCK_N=block_n_dn,
+            BLOCK_K=64,
+            USE_FP8=False,
+            num_warps=4,
+            num_stages=3,
+        )
     return out_pair.view(N, K, D).sum(dim=1)
 
 
@@ -940,45 +992,46 @@ def _routed_moe_fp8_impl(
     block_n_up = 128 if I >= 128 else 64
     block_n_dn = 128 if D >= 128 else 64
 
-    x_fp8 = (h_flat.float() * inv_up_act_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-    _moe_gemm_up_kernel[(max_tiles, triton.cdiv(I, block_n_up))](
-        x_fp8,
-        gate_up_fp8,
-        w_gate_scale,
-        w_up_scale,
-        up_act_scale,
-        tile_expert,
-        padded_pair,
-        out_act,
-        D=D,
-        I=I,
-        TOP_K=K,
-        BLOCK_M=_MOE_BLOCK_M,
-        BLOCK_N=block_n_up,
-        BLOCK_K=128 if D >= 128 else 64,
-        USE_FP8=True,
-        num_warps=4,
-        num_stages=3,
-    )
-    act_fp8 = (out_act.float() * inv_down_act_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-    _moe_gemm_down_kernel[(max_tiles, triton.cdiv(D, block_n_dn))](
-        act_fp8,
-        down_fp8,
-        w_down_scale,
-        down_act_scale,
-        w_flat,
-        tile_expert,
-        padded_pair,
-        out_pair,
-        D=D,
-        I=I,
-        BLOCK_M=_MOE_BLOCK_M,
-        BLOCK_N=block_n_dn,
-        BLOCK_K=128 if I >= 128 else 64,
-        USE_FP8=True,
-        num_warps=4,
-        num_stages=3,
-    )
+    with torch.cuda.device(h_flat.device):
+        x_fp8 = (h_flat.float() * inv_up_act_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        _moe_gemm_up_kernel[(max_tiles, triton.cdiv(I, block_n_up))](
+            x_fp8,
+            gate_up_fp8,
+            w_gate_scale,
+            w_up_scale,
+            up_act_scale,
+            tile_expert,
+            padded_pair,
+            out_act,
+            D=D,
+            I=I,
+            TOP_K=K,
+            BLOCK_M=_MOE_BLOCK_M,
+            BLOCK_N=block_n_up,
+            BLOCK_K=128 if D >= 128 else 64,
+            USE_FP8=True,
+            num_warps=4,
+            num_stages=3,
+        )
+        act_fp8 = (out_act.float() * inv_down_act_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        _moe_gemm_down_kernel[(max_tiles, triton.cdiv(D, block_n_dn))](
+            act_fp8,
+            down_fp8,
+            w_down_scale,
+            down_act_scale,
+            w_flat,
+            tile_expert,
+            padded_pair,
+            out_pair,
+            D=D,
+            I=I,
+            BLOCK_M=_MOE_BLOCK_M,
+            BLOCK_N=block_n_dn,
+            BLOCK_K=128 if I >= 128 else 64,
+            USE_FP8=True,
+            num_warps=4,
+            num_stages=3,
+        )
     return out_pair.view(N, K, D).sum(dim=1), out_act, padded_pair
 
 
@@ -1156,59 +1209,80 @@ class LingBotSparseMoE(nn.Module):
         self._obs_down_amax: float = 0.0
         self.requires_grad_(False)
 
+    @staticmethod
+    def _quantize_routed_proj(w_f32: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        scale = (w_f32.abs().amax(dim=-1) / 448.0).clamp_min(1e-12)
+        q_fp8 = (w_f32 / scale.unsqueeze(-1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        return q_fp8, scale
+
+    @torch.no_grad()
+    def _set_routed_proj(self, kind: str, w_f32: torch.Tensor) -> None:
+        I = self.moe_inter
+        q_fp8, scale = self._quantize_routed_proj(w_f32)
+        if kind == "gate":
+            self.gate_up_fp8[:, :I, :].copy_(q_fp8)
+            self.w_gate_scale.copy_(scale)
+        elif kind == "up":
+            self.gate_up_fp8[:, I:, :].copy_(q_fp8)
+            self.w_up_scale.copy_(scale)
+        else:
+            self.down_fp8.copy_(q_fp8)
+            self.w_down_scale.copy_(scale)
+
     @torch.no_grad()
     def _init_random_fp8(self) -> None:
         dev = self.gate_up_fp8.device
         E, D, I = self.num_experts, self.hidden_size, self.moe_inter
         gu = torch.randn((E, 2 * I, D), dtype=torch.float32, device=dev) * 0.02
         dn = torch.randn((E, D, I), dtype=torch.float32, device=dev) * 0.02
-        self._quantize_routed_weights(gu[:, :I], gu[:, I:], dn)
+        self._set_routed_proj("gate", gu[:, :I])
+        self._set_routed_proj("up", gu[:, I:])
+        self._set_routed_proj("down", dn)
+
+    def bind_weights(self, binder: WeightBinder) -> None:
+        binder.sub("gate", self.gate)
+        binder.param("e_score_correction_bias", self.e_score_correction_bias)
+        E, D, I = self.num_experts, self.hidden_size, self.moe_inter
+        if self.use_fp8:
+            dev = self.gate_up_fp8.device
+            for key_name, shape, kind in (
+                ("experts.gate_proj", (E, I, D), "gate"),
+                ("experts.up_proj", (E, I, D), "up"),
+                ("experts.down_proj", (E, D, I), "down"),
+            ):
+                binder.fused_group(
+                    (key_name,),
+                    shapes=(shape,),
+                    dtype=torch.float32,
+                    device=dev,
+                    apply_fn=lambda parts, k=kind: self._set_routed_proj(k, parts[0]),
+                )
+        else:
+            assert self.gate_up_weight is not None and self.down_weight is not None
+            binder.param("experts.gate_proj", self.gate_up_weight[:, :I, :])
+            binder.param("experts.up_proj", self.gate_up_weight[:, I:, :])
+            binder.param("experts.down_proj", self.down_weight)
+
+        binder.fused_linear(
+            ("shared_expert.gate_proj", "shared_expert.up_proj"),
+            self.shared_gate_up,
+            (self.shared_inter, self.shared_inter),
+        )
+        binder.sub("shared_expert.down_proj", self.shared_down)
+        if self.shared_expert_gate is not None:
+            binder.sub("shared_expert_gate", self.shared_expert_gate)
 
     @torch.no_grad()
-    def _quantize_routed_weights(self, wg_f32: torch.Tensor, wu_f32: torch.Tensor, wd_f32: torch.Tensor) -> None:
-        gs = (wg_f32.abs().amax(dim=-1) / 448.0).clamp_min(1e-12)
-        us = (wu_f32.abs().amax(dim=-1) / 448.0).clamp_min(1e-12)
-        ds = (wd_f32.abs().amax(dim=-1) / 448.0).clamp_min(1e-12)
-        qg = (wg_f32 / gs.unsqueeze(-1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-        qu = (wu_f32 / us.unsqueeze(-1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-        qd = (wd_f32 / ds.unsqueeze(-1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-        self.gate_up_fp8.copy_(torch.cat([qg, qu], dim=1))
-        self.down_fp8.copy_(qd)
-        self.w_gate_scale.copy_(gs)
-        self.w_up_scale.copy_(us)
-        self.w_down_scale.copy_(ds)
-
-    def load_weights(self, loader: SafetensorLoader, prefix: str, device: torch.device) -> None:
-        loader.load_linear(self.gate, f"{prefix}.gate", device=device, dtype=torch.float32)
-        with torch.no_grad():
-            self.e_score_correction_bias.copy_(
-                loader.tensor(f"{prefix}.e_score_correction_bias", device=device, dtype=torch.float32)
-            )
-            if self.use_fp8:
-                wg = loader.tensor(f"{prefix}.experts.gate_proj", device=device, dtype=torch.float32)
-                wu = loader.tensor(f"{prefix}.experts.up_proj", device=device, dtype=torch.float32)
-                wd = loader.tensor(f"{prefix}.experts.down_proj", device=device, dtype=torch.float32)
-                self._quantize_routed_weights(wg, wu, wd)
-            else:
-                wg = loader.tensor(f"{prefix}.experts.gate_proj", device=device, dtype=torch.bfloat16)
-                wu = loader.tensor(f"{prefix}.experts.up_proj", device=device, dtype=torch.bfloat16)
-                wd = loader.tensor(f"{prefix}.experts.down_proj", device=device, dtype=torch.bfloat16)
-                self.gate_up_weight.copy_(torch.cat([wg, wu], dim=1))
-                self.down_weight.copy_(wd)
-
-        sg = loader.tensor(f"{prefix}.shared_expert.gate_proj.weight", device=device)
-        su = loader.tensor(f"{prefix}.shared_expert.up_proj.weight", device=device)
-        self.shared_gate_up.set_weight(torch.cat([sg, su], dim=0))
-        self.shared_down.set_weight(loader.tensor(f"{prefix}.shared_expert.down_proj.weight", device=device))
-        if self.shared_expert_gate is not None:
-            loader.load_linear(self.shared_expert_gate, f"{prefix}.shared_expert_gate", device=device)
-
     def begin_calibration(self) -> None:
         if self.use_fp8:
             require_fp8_device(self.gate_up_fp8.device)
             self._calibrating = True
             self._obs_up_amax = 0.0
             self._obs_down_amax = 0.0
+            self.up_act_scale.fill_(8.0 / 448.0)
+            self.inv_up_act_scale.fill_(448.0 / 8.0)
+            self.down_act_scale.fill_(8.0 / 448.0)
+            self.inv_down_act_scale.fill_(448.0 / 8.0)
 
     @torch.no_grad()
     def finish_calibration(self) -> None:
@@ -1297,15 +1371,14 @@ class LingBotSparseMoE(nn.Module):
 class _LingBotDenseMLP(nn.Module):
     def __init__(self, cfg: LingBotConfig, *, use_fp8: bool, device: torch.device) -> None:
         super().__init__()
+        self.mlp_dim = cfg.expert_mlp_dim
         self.gate_up = FP8Linear(cfg.expert_width, 2 * cfg.expert_mlp_dim, use_fp8=use_fp8, device=device)
         self.down = FP8Linear(cfg.expert_mlp_dim, cfg.expert_width, use_fp8=use_fp8, device=device)
         self.requires_grad_(False)
 
-    def load_weights(self, loader: SafetensorLoader, prefix: str, device: torch.device) -> None:
-        wg = loader.tensor(f"{prefix}.gate_proj.weight", device=device)
-        wu = loader.tensor(f"{prefix}.up_proj.weight", device=device)
-        self.gate_up.set_weight(torch.cat([wg, wu], dim=0))
-        self.down.set_weight(loader.tensor(f"{prefix}.down_proj.weight", device=device))
+    def bind_weights(self, binder: WeightBinder) -> None:
+        binder.fused_linear(("gate_proj", "up_proj"), self.gate_up, (self.mlp_dim, self.mlp_dim))
+        binder.sub("down_proj", self.down)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         g, u = self.gate_up(x).chunk(2, dim=-1)
@@ -1400,28 +1473,16 @@ class LingBotExpertLayer(nn.Module):
             self.mlp = _LingBotDenseMLP(cfg, use_fp8=use_fp8, device=device)
         self.requires_grad_(False)
 
-    def load_weights(self, loader: SafetensorLoader, prefix: str, device: torch.device) -> None:
-        if self.adanorm_time:
-            assert isinstance(self.input_layernorm, LingBotAdaRMSNorm)
-            assert isinstance(self.post_attention_layernorm, LingBotAdaRMSNorm)
-            self.input_layernorm.load_weights(loader, f"{prefix}.input_layernorm", device)
-            self.post_attention_layernorm.load_weights(loader, f"{prefix}.post_attention_layernorm", device)
-        else:
-            with torch.no_grad():
-                self.input_layernorm.weight.copy_(loader.tensor(f"{prefix}.input_layernorm.weight", device=device))
-                self.post_attention_layernorm.weight.copy_(
-                    loader.tensor(f"{prefix}.post_attention_layernorm.weight", device=device)
-                )
-
-        wq = loader.tensor(f"{prefix}.self_attn.q_proj.weight", device=device)
-        wk = loader.tensor(f"{prefix}.self_attn.k_proj.weight", device=device)
-        wv = loader.tensor(f"{prefix}.self_attn.v_proj.weight", device=device)
-        bq = loader.tensor(f"{prefix}.self_attn.q_proj.bias", device=device)
-        bk = loader.tensor(f"{prefix}.self_attn.k_proj.bias", device=device)
-        bv = loader.tensor(f"{prefix}.self_attn.v_proj.bias", device=device)
-        self.qkv_proj.set_weight(torch.cat([wq, wk, wv], dim=0), torch.cat([bq, bk, bv], dim=0))
-        self.o_proj.set_weight(loader.tensor(f"{prefix}.self_attn.o_proj.weight", device=device))
-        self.mlp.load_weights(loader, f"{prefix}.mlp", device)  # type: ignore[operator]
+    def bind_weights(self, binder: WeightBinder) -> None:
+        binder.sub("input_layernorm", self.input_layernorm)
+        binder.sub("post_attention_layernorm", self.post_attention_layernorm)
+        binder.fused_linear(
+            ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"),
+            self.qkv_proj,
+            (self.q_dim, self.kv_dim, self.kv_dim),
+        )
+        binder.sub("self_attn.o_proj", self.o_proj)
+        binder.sub("mlp", self.mlp)
 
     def forward(
         self,
@@ -1451,7 +1512,7 @@ class LingBotExpertLayer(nn.Module):
         return x + self.mlp(h2)
 
 
-class LingBotFastHead(FastHead):
+class LingBotFastHead(FlowFastHead):
     """System-1 36-layer Qwen2 Sparse-MoE Flow-Matching Action Head for LingBot-VLA 2.0.
 
     ``fast_obs`` has shape ``(max_state_dim,)`` carrying the continuous robot state vector;
@@ -1477,6 +1538,8 @@ class LingBotFastHead(FastHead):
         self.max_q_len = max(64, 1 + cfg.chunk_size)
         self.max_q_heads = cfg.action_heads
         self.rtc_conditioning_supported = bool(cfg.rtc_conditioning_supported)
+        self.num_flow_steps = cfg.num_inference_steps
+        self.flow_noise_at_one = True
 
         validate_fast_precision(cfg.fast_precision)
         use_fp8 = cfg.fast_precision == "fp8"
@@ -1531,24 +1594,16 @@ class LingBotFastHead(FastHead):
         self.register_buffer("base_noise", init_eps.to(device=dev))
         self.requires_grad_(False)
 
-    def load_weights(self, loader: SafetensorLoader, device: Union[str, torch.device]) -> None:
-        dev = torch.device(device)
-        m_prefix = "model." if loader.has("model.action_in_proj.weight") else ""
-        loader.load_linear(self.state_proj, f"{m_prefix}state_proj", device=dev, dtype=torch.float32)
-        loader.load_linear(self.action_in_proj, f"{m_prefix}action_in_proj", device=dev, dtype=torch.float32)
-        loader.load_linear(self.action_time_mlp_in, f"{m_prefix}action_time_mlp_in", device=dev, dtype=torch.float32)
-        loader.load_linear(self.action_time_mlp_out, f"{m_prefix}action_time_mlp_out", device=dev, dtype=torch.float32)
-        loader.load_linear(self.action_out_proj, f"{m_prefix}action_out_proj", device=dev, dtype=torch.float32)
-
-        e_root = f"{m_prefix}qwenvl_with_expert.qwen_expert.model"
+    def bind_weights(self, binder: WeightBinder) -> None:
+        binder.sub("state_proj", self.state_proj)
+        binder.sub("action_in_proj", self.action_in_proj)
+        binder.sub("action_time_mlp_in", self.action_time_mlp_in)
+        binder.sub("action_time_mlp_out", self.action_time_mlp_out)
+        binder.sub("action_out_proj", self.action_out_proj)
+        e_root = "qwenvl_with_expert.qwen_expert.model"
         for idx, layer in enumerate(self.layers):
-            layer.load_weights(loader, f"{e_root}.layers.{idx}", dev)
-        if self.cfg.final_norm_adanorm:
-            assert isinstance(self.final_norm, LingBotAdaRMSNorm)
-            self.final_norm.load_weights(loader, f"{e_root}.norm", dev)
-        else:
-            with torch.no_grad():
-                self.final_norm.weight.copy_(loader.tensor(f"{e_root}.norm.weight", device=dev))
+            binder.sub(f"{e_root}.layers.{idx}", layer)
+        binder.sub(f"{e_root}.norm", self.final_norm)
 
     def validate_channel(self, channel: TemporalChannel) -> None:
         if channel.mode != "kv":
@@ -1652,56 +1707,54 @@ class LingBotFastHead(FastHead):
         h_out = self.final_norm(h, sin_emb_f32) if self.cfg.final_norm_adanorm else self.final_norm(h)
         return self.action_out_proj(h_out[:, -self.chunk_size :, :].float())
 
-    def forward_with_noise(
-        self,
-        robot_state: torch.Tensor,
-        state: SemanticStateView,
-        noise: torch.Tensor,
-        *,
-        frozen_prefix: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        """Runs exact NOISE_AT_ONE Euler integration from ``noise`` ``[B, chunk_size, max_action_dim]``."""
-        x_t = noise.float().clone()
-        state_emb_f32 = self.state_proj(robot_state.float()).unsqueeze(1)
-        prefix_offsets = (state.seq_lens.to(torch.int64) + self.cfg.mrope_delta).clamp_min(0)
-        pos_ids = prefix_offsets.unsqueeze(1) + self.suffix_offsets.unsqueeze(0)
-
-        num_steps = self.cfg.num_inference_steps
-        dt = -1.0 / float(num_steps)
-        P_len = frozen_prefix.size(1) if frozen_prefix is not None else 0
-        pref_f32 = frozen_prefix.float() if frozen_prefix is not None else None
-
-        for step in range(num_steps):
-            t_cur = 1.0 - step / float(num_steps)
-            v_t = self._step_velocity(state_emb_f32, x_t, step, pos_ids, state)
-            x_t = x_t + dt * v_t
-            if pref_f32 is not None and P_len > 0:
-                t_next = max(0.0, t_cur + dt)
-                inpaint = (1.0 - t_next) * pref_f32 + t_next * noise[:, :P_len, : self.action_dim].float()
-                inpaint = state.splice_prefix(x_t[:, :P_len, : self.action_dim], inpaint)
-                x_t = torch.cat(
-                    [
-                        torch.cat([inpaint, x_t[:, :P_len, self.action_dim :]], dim=-1),
-                        x_t[:, P_len:, :],
-                    ],
-                    dim=1,
-                )
-
-        return x_t[:, :, : self.action_dim].to(torch.bfloat16)
-
-    def forward(
+    def prepare_flow_velocity(
         self,
         fast_obs: torch.Tensor,
         state: SemanticStateView,
-        frozen_prefix: torch.Tensor,
-    ) -> torch.Tensor:
-        if fast_obs.ndim != 2 or fast_obs.size(1) != self.cfg.max_state_dim:
-            raise ValueError(
-                f"LingBotFastHead expects fast_obs state of shape (B, {self.cfg.max_state_dim}), "
-                f"got {tuple(fast_obs.shape)}"
-            )
-        noise = self.base_noise.expand(fast_obs.size(0), -1, -1)
-        return self.forward_with_noise(fast_obs, state, noise, frozen_prefix=frozen_prefix)
+    ) -> Callable[[torch.Tensor, int], torch.Tensor]:
+        state_emb_f32 = self.state_proj(fast_obs.float()).unsqueeze(1)
+        prefix_offsets = (state.seq_lens.to(torch.int64) + self.cfg.mrope_delta).clamp_min(0)
+        pos_ids = prefix_offsets.unsqueeze(1) + self.suffix_offsets.unsqueeze(0)
+        return lambda x_t, step: self._step_velocity(state_emb_f32, x_t, step, pos_ids, state)
+
+
+def _infer_lingbot_align_kwargs(
+    config: Dict[str, Any],
+    model_kwargs: Dict[str, Any],
+    weight_keys: Set[str],
+) -> None:
+    if "align_params" in config:
+        return
+    m_prefix = "model." if any(k.startswith("model.") for k in weight_keys) else ""
+    has_key = weight_keys.__contains__
+    if "use_depth_align" not in config and "use_depth_align" not in model_kwargs:
+        model_kwargs["use_depth_align"] = has_key(f"{m_prefix}depth_align_embs")
+    eff_depth_align = bool(model_kwargs.get("use_depth_align", config.get("use_depth_align", True)))
+    if not eff_depth_align:
+        return
+    if "use_future_depth" not in config and "use_future_depth" not in model_kwargs:
+        model_kwargs["use_future_depth"] = has_key(f"{m_prefix}future_depth_align_embs")
+    if "use_future_video" not in config and "use_future_video" not in model_kwargs:
+        model_kwargs["use_future_video"] = has_key(
+            f"{m_prefix}current_video_align_embs"
+        ) or has_key(f"{m_prefix}future_video_align_embs")
+    if "use_current_shared_task_proj" not in config and "use_current_shared_task_proj" not in model_kwargs:
+        model_kwargs["use_current_shared_task_proj"] = has_key(
+            f"{m_prefix}current_shared_task_proj.weight"
+        )
+    if "use_shared_future_task_proj" not in config and "use_shared_future_task_proj" not in model_kwargs:
+        model_kwargs["use_shared_future_task_proj"] = has_key(
+            f"{m_prefix}future_shared_task_proj.weight"
+        )
+    if "share_future_depth_query" not in config and "share_future_depth_query" not in model_kwargs:
+        eff_fut_depth = bool(model_kwargs.get("use_future_depth", config.get("use_future_depth", True)))
+        eff_shared_fut_proj = bool(
+            model_kwargs.get("use_shared_future_task_proj", config.get("use_shared_future_task_proj", True))
+        )
+        has_fut_vid_embs = has_key(f"{m_prefix}future_video_align_embs")
+        model_kwargs["share_future_depth_query"] = not (
+            has_fut_vid_embs and (not eff_fut_depth or not eff_shared_fut_proj)
+        )
 
 
 def build_lingbot(
@@ -1712,6 +1765,8 @@ def build_lingbot(
     fast_devices: Sequence[int],
     fast_precision: str = "bf16",
     prompt: Optional[Union[str, Sequence[int], torch.Tensor]] = None,
+    weights: Optional[Mapping[str, torch.Tensor]] = None,
+    strict_weights: bool = True,
     **model_kwargs: Any,
 ) -> DualSystemDeployment:
     validate_fast_precision(fast_precision)
@@ -1762,164 +1817,30 @@ def build_lingbot(
         base_plen = int(config.get("tokenizer_max_length", config.get("prompt_len", LingBotConfig.prompt_len)))
         model_kwargs["prompt_len"] = max(base_plen, req_len)
 
-    eff_prompt = prompt if prompt is not None else "manipulate the object"
-    slow_replicas: List[List[nn.Module]] = []
-    fast_shards: List[FastHead] = []
+    ckpt_keys = peek_checkpoint_keys(checkpoint_dir, weights=weights, strict=strict_weights)
+    if ckpt_keys is not None:
+        _infer_lingbot_align_kwargs(config, model_kwargs, ckpt_keys)
+    cfg = LingBotConfig.from_dict(config, fast_precision=fast_precision, **model_kwargs)
 
-    if checkpoint_dir is not None:
-        with SafetensorLoader(checkpoint_dir) as loader:
-            m_prefix = "model." if loader.has("model.action_in_proj.weight") else ""
-            if "align_params" not in config:
-                if "use_depth_align" not in config and "use_depth_align" not in model_kwargs:
-                    model_kwargs["use_depth_align"] = loader.has(f"{m_prefix}depth_align_embs")
-                eff_depth_align = bool(model_kwargs.get("use_depth_align", config.get("use_depth_align", True)))
-                if eff_depth_align:
-                    if "use_future_depth" not in config and "use_future_depth" not in model_kwargs:
-                        model_kwargs["use_future_depth"] = loader.has(f"{m_prefix}future_depth_align_embs")
-                    if "use_future_video" not in config and "use_future_video" not in model_kwargs:
-                        model_kwargs["use_future_video"] = loader.has(
-                            f"{m_prefix}current_video_align_embs"
-                        ) or loader.has(f"{m_prefix}future_video_align_embs")
-                    if (
-                        "use_current_shared_task_proj" not in config
-                        and "use_current_shared_task_proj" not in model_kwargs
-                    ):
-                        model_kwargs["use_current_shared_task_proj"] = loader.has(
-                            f"{m_prefix}current_shared_task_proj.weight"
-                        )
-                    if (
-                        "use_shared_future_task_proj" not in config
-                        and "use_shared_future_task_proj" not in model_kwargs
-                    ):
-                        model_kwargs["use_shared_future_task_proj"] = loader.has(
-                            f"{m_prefix}future_shared_task_proj.weight"
-                        )
-                    if (
-                        "share_future_depth_query" not in config
-                        and "share_future_depth_query" not in model_kwargs
-                    ):
-                        eff_fut_depth = bool(
-                            model_kwargs.get("use_future_depth", config.get("use_future_depth", True))
-                        )
-                        eff_shared_fut_proj = bool(
-                            model_kwargs.get(
-                                "use_shared_future_task_proj",
-                                config.get("use_shared_future_task_proj", True),
-                            )
-                        )
-                        has_fut_vid_embs = loader.has(f"{m_prefix}future_video_align_embs")
-                        model_kwargs["share_future_depth_query"] = not (
-                            has_fut_vid_embs and (not eff_fut_depth or not eff_shared_fut_proj)
-                        )
-
-            cfg = LingBotConfig.from_dict(config, fast_precision=fast_precision, **model_kwargs)
-            P = len(slow_devices[0])
-            L = cfg.num_layers
-            if P > L:
-                raise ValueError(f"Cannot split {L} LingBot Qwen3-VL layers across {P} pipeline stages")
-
-            embed_cpu: Optional[torch.Tensor] = None
-            task_q_cpu: Optional[torch.Tensor] = None
-            for pipe_devs in slow_devices:
-                stages: List[nn.Module] = []
-                for p, dev_id in enumerate(pipe_devs):
-                    lo = (p * L) // P
-                    hi = ((p + 1) * L) // P
-                    stg = LingBotSlowStage(
-                        cfg,
-                        layer_start=lo,
-                        layer_end=hi,
-                        is_first_stage=(p == 0),
-                        is_last_stage=(p == P - 1),
-                        device=f"cuda:{int(dev_id)}",
-                    )
-                    embed_cpu, task_q_cpu = stg.load_weights(
-                        loader,
-                        f"cuda:{int(dev_id)}",
-                        embed_weight_cpu=embed_cpu,
-                        task_query_cpu=task_q_cpu,
-                    )
-                    if p == 0:
-                        stg.set_prompt(eff_prompt)
-                    stg.eval()
-                    stages.append(stg)
-                slow_replicas.append(stages)
-
-            ch_cal = slow_replicas[0][0].channel  # type: ignore[attr-defined]
-            cal_seq_len = slow_replicas[0][0].get_stream_prompt_meta(0)[0]  # type: ignore[attr-defined]
-            sample_kv = (
-                capture_slow_calibration_sample(
-                    slow_replicas[0], ch_cal, (cfg.num_cameras, 3, cfg.image_size, cfg.image_size)
-                )[0]
-                if fast_precision == "fp8"
-                else None
-            )
-            for dev_id in fast_devices:
-                f_dev = torch.device(f"cuda:{int(dev_id)}")
-                head = LingBotFastHead(cfg, device=f_dev, init_weights=False)
-                head.load_weights(loader, f_dev)
-                head.eval()
-                head.calibrate_fp8(ch_cal, f_dev, sample_kv=sample_kv, sample_seq_len=cal_seq_len)
-                fast_shards.append(head)
-
-            loader.verify_all_consumed(
-                ignore_keys=_OPTIONAL_LM_HEAD_KEYS,
-                ignore_prefixes=_AUX_ALIGN_PROJECTOR_PREFIXES,
-            )
-    else:
-        cfg = LingBotConfig.from_dict(config, fast_precision=fast_precision, **model_kwargs)
-        P = len(slow_devices[0])
-        L = cfg.num_layers
-        if P > L:
-            raise ValueError(f"Cannot split {L} LingBot Qwen3-VL layers across {P} pipeline stages")
-
-        for pipe_devs in slow_devices:
-            stages = []
-            for p, dev_id in enumerate(pipe_devs):
-                lo = (p * L) // P
-                hi = ((p + 1) * L) // P
-                stg = LingBotSlowStage(
-                    cfg,
-                    layer_start=lo,
-                    layer_end=hi,
-                    is_first_stage=(p == 0),
-                    is_last_stage=(p == P - 1),
-                    device=f"cuda:{int(dev_id)}",
-                )
-                if p == 0 and prompt is not None:
-                    stg.set_prompt(prompt)
-                stg.eval()
-                stages.append(stg)
-            slow_replicas.append(stages)
-
-        ch_cal = slow_replicas[0][0].channel  # type: ignore[attr-defined]
-        cal_seq_len = slow_replicas[0][0].get_stream_prompt_meta(0)[0]  # type: ignore[attr-defined]
-        sample_kv = (
-            capture_slow_calibration_sample(
-                slow_replicas[0], ch_cal, (cfg.num_cameras, 3, cfg.image_size, cfg.image_size)
-            )[0]
-            if fast_precision == "fp8"
-            else None
-        )
-        for dev_id in fast_devices:
-            f_dev = torch.device(f"cuda:{int(dev_id)}")
-            head = LingBotFastHead(cfg, device=f_dev)
-            head.eval()
-            head.calibrate_fp8(ch_cal, f_dev, sample_kv=sample_kv, sample_seq_len=cal_seq_len)
-            fast_shards.append(head)
-
-    ch = slow_replicas[0][0].channel  # type: ignore[attr-defined]
-    return DualSystemDeployment(
-        channel=ch,
-        slow_replicas=slow_replicas,
-        fast_shards=fast_shards,
-        action_dim=cfg.action_dim,
-        chunk_size=cfg.chunk_size,
-        slow_obs_shape=(cfg.num_cameras, 3, cfg.image_size, cfg.image_size),
-        fast_obs_shape=(cfg.max_state_dim,),
-        fast_obs_is_noise=bool(fast_shards[0].fast_obs_is_noise),
-        rtc_conditioning_supported=bool(fast_shards[0].rtc_conditioning_supported),
-        step_dt_ms=fast_shards[0].resolve_step_dt_ms(),
-        max_q_len=max(64, 1 + cfg.chunk_size),
-        max_q_heads=cfg.action_heads,
+    return build_dual_system(
+        num_slow_layers=cfg.num_layers,
+        make_slow_stage=lambda lo, hi, is_first, is_last, dev: LingBotSlowStage(
+            cfg,
+            layer_start=lo,
+            layer_end=hi,
+            is_first_stage=is_first,
+            is_last_stage=is_last,
+            device=dev,
+        ),
+        make_fast_head=lambda dev, init_w: LingBotFastHead(cfg, device=dev, init_weights=init_w),
+        checkpoint_dir=checkpoint_dir,
+        weights=weights,
+        strict_weights=strict_weights,
+        slow_devices=slow_devices,
+        fast_devices=fast_devices,
+        fast_precision=fast_precision,
+        prompt=prompt,
+        model_name="LingBot Qwen3-VL",
+        ignore_weight_keys=_OPTIONAL_LM_HEAD_KEYS,
+        ignore_weight_prefixes=_AUX_ALIGN_PROJECTOR_PREFIXES,
     )

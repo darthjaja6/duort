@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 import itertools
 import math
 from typing import List, Optional, Sequence, Tuple, Union
@@ -10,7 +11,7 @@ import torch.nn.functional as F
 
 from ..channel import SemanticStateView, TemporalChannel, mark_sliceable
 from .base import FastHead, validate_fast_precision
-from .hub import SafetensorLoader
+from .hub import WeightBinder
 
 
 def require_fp8_device(device: Union[str, torch.device]) -> None:
@@ -99,13 +100,20 @@ class FP8Linear(nn.Module):
         if bias_bf16 is not None:
             if self.bias is None:
                 raise ValueError("Bias tensor provided to FP8Linear initialized with bias=False")
+            if tuple(bias_bf16.shape) != tuple(self.bias.shape):
+                raise ValueError(
+                    f"Expected bias shape {tuple(self.bias.shape)}, got {tuple(bias_bf16.shape)}"
+                )
             self.bias.copy_(bias_bf16.to(device=dev, dtype=torch.bfloat16))
 
+    @torch.no_grad()
     def begin_calibration(self) -> None:
         if self.use_fp8:
             require_fp8_device(self.w_fp8.device)
             self._calibrating = True
             self._obs_amax = 0.0
+            self.act_scale.fill_(8.0 / 448.0)
+            self.inv_act_scale.fill_(448.0 / 8.0)
 
     @torch.no_grad()
     def finish_calibration(self) -> None:
@@ -193,7 +201,8 @@ def capture_slow_calibration_sample(
             cap.prompt_slot_ids = cap.prompt_slot_ids.to(device=stg_t.device)
         if cap.seq_lens is not None and cap.seq_lens.device != stg_t.device:
             cap.seq_lens = cap.seq_lens.to(device=stg_t.device)
-        x = stg(x.to(device=stg_t.device, dtype=torch.bfloat16), cap)
+        with (torch.cuda.device(stg_t.device) if stg_t.is_cuda else nullcontext()):
+            x = stg(x.to(device=stg_t.device, dtype=torch.bfloat16), cap)
     if channel.mode == "kv":
         if any(t is None for t in cap.k_layers) or any(t is None for t in cap.v_layers):
             return None, None
@@ -440,30 +449,25 @@ class SigLIPVisionTower(nn.Module):
         self.post_layernorm = nn.LayerNorm(hidden_size, eps=eps, device=device, dtype=torch.bfloat16)
         self.requires_grad_(False)
 
-    def load_weights(self, loader: SafetensorLoader, prefix: str, device: Union[str, torch.device]) -> None:
-        with torch.no_grad():
-            conv_w = loader.tensor(f"{prefix}.embeddings.patch_embedding.weight", device=device)
-            self.patch_embedding.weight.copy_(conv_w.reshape(self.hidden_size, -1))
-            self.patch_embedding.bias.copy_(
-                loader.tensor(f"{prefix}.embeddings.patch_embedding.bias", device=device)
-            )
-            self.position_embedding.weight.copy_(
-                loader.tensor(f"{prefix}.embeddings.position_embedding.weight", device=device)
-            )
-            for idx, blk in enumerate(self.layers):
-                lp = f"{prefix}.encoder.layers.{idx}"
-                blk.layer_norm1.weight.copy_(loader.tensor(f"{lp}.layer_norm1.weight", device=device))
-                blk.layer_norm1.bias.copy_(loader.tensor(f"{lp}.layer_norm1.bias", device=device))
-                blk.layer_norm2.weight.copy_(loader.tensor(f"{lp}.layer_norm2.weight", device=device))
-                blk.layer_norm2.bias.copy_(loader.tensor(f"{lp}.layer_norm2.bias", device=device))
-                loader.load_linear(blk.q_proj, f"{lp}.self_attn.q_proj", device=device)
-                loader.load_linear(blk.k_proj, f"{lp}.self_attn.k_proj", device=device)
-                loader.load_linear(blk.v_proj, f"{lp}.self_attn.v_proj", device=device)
-                loader.load_linear(blk.out_proj, f"{lp}.self_attn.out_proj", device=device)
-                loader.load_linear(blk.fc1, f"{lp}.mlp.fc1", device=device)
-                loader.load_linear(blk.fc2, f"{lp}.mlp.fc2", device=device)
-            self.post_layernorm.weight.copy_(loader.tensor(f"{prefix}.post_layernorm.weight", device=device))
-            self.post_layernorm.bias.copy_(loader.tensor(f"{prefix}.post_layernorm.bias", device=device))
+    def bind_weights(self, binder: WeightBinder) -> None:
+        binder.param(
+            "embeddings.patch_embedding.weight",
+            self.patch_embedding.weight,
+            transform=lambda w: w.reshape(self.hidden_size, -1) if w.ndim > 2 and w.size(0) == self.hidden_size else w,
+        )
+        binder.param("embeddings.patch_embedding.bias", self.patch_embedding.bias)
+        binder.sub("embeddings.position_embedding", self.position_embedding)
+        for idx, blk in enumerate(self.layers):
+            lp = f"encoder.layers.{idx}"
+            binder.sub(f"{lp}.layer_norm1", blk.layer_norm1)
+            binder.sub(f"{lp}.layer_norm2", blk.layer_norm2)
+            binder.sub(f"{lp}.self_attn.q_proj", blk.q_proj)
+            binder.sub(f"{lp}.self_attn.k_proj", blk.k_proj)
+            binder.sub(f"{lp}.self_attn.v_proj", blk.v_proj)
+            binder.sub(f"{lp}.self_attn.out_proj", blk.out_proj)
+            binder.sub(f"{lp}.mlp.fc1", blk.fc1)
+            binder.sub(f"{lp}.mlp.fc2", blk.fc2)
+        binder.sub("post_layernorm", self.post_layernorm)
 
     def forward(self, images: torch.Tensor) -> torch.Tensor:
         """Encodes [B, num_cams, 3, H, W] in [0, 1] -> [B, num_cams, num_patches, hidden_size]."""
@@ -510,13 +514,6 @@ class Qwen3VLVisionPatchMerger(nn.Module):
         )
         self.requires_grad_(False)
 
-    def load_weights(self, loader: SafetensorLoader, prefix: str, device: Union[str, torch.device]) -> None:
-        with torch.no_grad():
-            self.norm.weight.copy_(loader.tensor(f"{prefix}.norm.weight", device=device))
-            self.norm.bias.copy_(loader.tensor(f"{prefix}.norm.bias", device=device))
-            loader.load_linear(self.linear_fc1, f"{prefix}.linear_fc1", device=device)
-            loader.load_linear(self.linear_fc2, f"{prefix}.linear_fc2", device=device)
-
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         n_imgs = x.size(0)
         h = self.norm(x.reshape(-1, self.merged_dim)) if self.use_postshuffle_norm else self.norm(x).reshape(-1, self.merged_dim)
@@ -554,16 +551,13 @@ class Qwen3VLVisionBlock(nn.Module):
         )
         self.requires_grad_(False)
 
-    def load_weights(self, loader: SafetensorLoader, prefix: str, device: Union[str, torch.device]) -> None:
-        with torch.no_grad():
-            self.norm1.weight.copy_(loader.tensor(f"{prefix}.norm1.weight", device=device))
-            self.norm1.bias.copy_(loader.tensor(f"{prefix}.norm1.bias", device=device))
-            self.norm2.weight.copy_(loader.tensor(f"{prefix}.norm2.weight", device=device))
-            self.norm2.bias.copy_(loader.tensor(f"{prefix}.norm2.bias", device=device))
-            loader.load_linear(self.qkv, f"{prefix}.attn.qkv", device=device)
-            loader.load_linear(self.proj, f"{prefix}.attn.proj", device=device)
-            loader.load_linear(self.linear_fc1, f"{prefix}.mlp.linear_fc1", device=device)
-            loader.load_linear(self.linear_fc2, f"{prefix}.mlp.linear_fc2", device=device)
+    def bind_weights(self, binder: WeightBinder) -> None:
+        binder.sub("norm1", self.norm1)
+        binder.sub("norm2", self.norm2)
+        binder.sub("attn.qkv", self.qkv)
+        binder.sub("attn.proj", self.proj)
+        binder.sub("mlp.linear_fc1", self.linear_fc1)
+        binder.sub("mlp.linear_fc2", self.linear_fc2)
 
     def forward(self, x: torch.Tensor, rot_cos: torch.Tensor, rot_sin: torch.Tensor) -> torch.Tensor:
         N, S, D = x.shape
@@ -698,17 +692,19 @@ class Qwen3VLVisionTower(nn.Module):
         self.register_buffer("rot_sin", torch.sin(angles).to(device=device))
         self.requires_grad_(False)
 
-    def load_weights(self, loader: SafetensorLoader, prefix: str, device: Union[str, torch.device]) -> None:
-        with torch.no_grad():
-            conv_w = loader.tensor(f"{prefix}.patch_embed.proj.weight", device=device)
-            self.patch_embed.weight.copy_(conv_w.reshape(self.hidden_size, -1))
-            self.patch_embed.bias.copy_(loader.tensor(f"{prefix}.patch_embed.proj.bias", device=device))
-            self.pos_embed.weight.copy_(loader.tensor(f"{prefix}.pos_embed.weight", device=device))
-            for idx, blk in enumerate(self.blocks):
-                blk.load_weights(loader, f"{prefix}.blocks.{idx}", device)
-            self.merger.load_weights(loader, f"{prefix}.merger", device)
-            for idx, dsm in enumerate(self.deepstack_mergers):
-                dsm.load_weights(loader, f"{prefix}.deepstack_merger_list.{idx}", device)
+    def bind_weights(self, binder: WeightBinder) -> None:
+        binder.param(
+            "patch_embed.proj.weight",
+            self.patch_embed.weight,
+            transform=lambda w: w.reshape(self.hidden_size, -1) if w.ndim > 2 and w.size(0) == self.hidden_size else w,
+        )
+        binder.param("patch_embed.proj.bias", self.patch_embed.bias)
+        binder.sub("pos_embed", self.pos_embed)
+        for idx, blk in enumerate(self.blocks):
+            binder.sub(f"blocks.{idx}", blk)
+        binder.sub("merger", self.merger)
+        for idx, dsm in enumerate(self.deepstack_mergers):
+            binder.sub(f"deepstack_merger_list.{idx}", dsm)
 
     def forward(self, images: torch.Tensor) -> Tuple[torch.Tensor, List[torch.Tensor]]:
         """Encodes [B, num_cams, 3, H, W] in [0, 1] -> ([B, num_cams, merged_patches, out_dim], deepstack_list)."""

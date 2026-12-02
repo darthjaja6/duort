@@ -739,21 +739,11 @@ std::pair<int32_t, int32_t> TimeAwareScheduler::busy_slow_prompt_rows(int32_t st
   return {busy_pending, busy_inflight};
 }
 
-void TimeAwareScheduler::submit_slow_obs(
+void TimeAwareScheduler::ingest_slow_obs_locked(
     int32_t stream_id,
-    int64_t t_obs_ns,
     const torch::Tensor& obs,
     int32_t seq_len,
     int32_t prompt_row) {
-  if (slow_replicas_.empty()) {
-    throw std::logic_error("submit_slow_obs called on Fast-only scheduler without local Slow stage");
-  }
-  if (stream_id < 0 || stream_id >= num_streams_) {
-    throw std::out_of_range("stream_id out of range");
-  }
-  if (!obs.is_contiguous() || obs.scalar_type() != torch::kBFloat16) {
-    throw std::invalid_argument("submit_slow_obs requires contiguous bfloat16 tensor");
-  }
   if (seq_len < 1 || seq_len > slow_frame_seq_len_) {
     throw std::invalid_argument("submit_slow_obs seq_len out of range [1, slow_frame_seq_len]");
   }
@@ -776,7 +766,6 @@ void TimeAwareScheduler::submit_slow_obs(
   }
   const size_t bytes = rep.per_stream_slow_obs[local_s].nbytes();
 
-  std::lock_guard<std::mutex> lk(ingress_[stream_id]->mu);
   if (obs.is_cuda() && obs.get_device() == dst_dev) {
     c10::cuda::CUDAGuard dev_guard(dst_dev);
     cudaStream_t caller_st = at::cuda::getCurrentCUDAStream(dst_dev).stream();
@@ -827,15 +816,127 @@ void TimeAwareScheduler::submit_slow_obs(
     DUORT_SCHED_CUDA_CHECK(cudaEventRecord(rep.slow_ingest_events[local_s], rep.slow_ingest_stream.stream()));
     DUORT_SCHED_CUDA_CHECK(cudaEventSynchronize(rep.slow_ingest_events[local_s]));
   }
+}
 
+void TimeAwareScheduler::submit_slow_obs(
+    int32_t stream_id,
+    int64_t t_obs_ns,
+    const torch::Tensor& obs,
+    int32_t seq_len,
+    int32_t prompt_row) {
+  if (slow_replicas_.empty()) {
+    throw std::logic_error("submit_slow_obs called on Fast-only scheduler without local Slow stage");
+  }
+  if (stream_id < 0 || stream_id >= num_streams_) {
+    throw std::out_of_range("stream_id out of range");
+  }
+  if (!obs.is_contiguous() || obs.scalar_type() != torch::kBFloat16) {
+    throw std::invalid_argument("submit_slow_obs requires contiguous bfloat16 tensor");
+  }
+
+  std::lock_guard<std::mutex> lk(ingress_[stream_id]->mu);
+  ingest_slow_obs_locked(stream_id, obs, seq_len, prompt_row);
   if (ingress_[stream_id]->slow_pending) {
     std::lock_guard<std::mutex> tlk(telem_mu_);
     telem_.slow_coalesced_drops++;
   }
   ingress_[stream_id]->pending_prompt_row = prompt_row;
   ingress_[stream_id]->slow_pending = true;
+  ingress_[stream_id]->slow_batch_hint = false;
   ingress_[stream_id]->slow_t_obs_ns = t_obs_ns;
   ingress_[stream_id]->slow_seq_len = seq_len;
+}
+
+void TimeAwareScheduler::submit_slow_obs_batch(
+    const std::vector<int32_t>& stream_ids,
+    int64_t t_obs_ns,
+    const torch::Tensor& obs_batch,
+    const std::vector<int32_t>& seq_lens,
+    const std::vector<int32_t>& prompt_rows) {
+  if (slow_replicas_.empty()) {
+    throw std::logic_error("submit_slow_obs_batch called on Fast-only scheduler without local Slow stage");
+  }
+  const int32_t B = static_cast<int32_t>(stream_ids.size());
+  if (B <= 0) return;
+  if (!obs_batch.is_contiguous() || obs_batch.scalar_type() != torch::kBFloat16 ||
+      obs_batch.dim() < 1 || obs_batch.size(0) != B) {
+    throw std::invalid_argument("submit_slow_obs_batch requires contiguous bfloat16 tensor with leading dim B");
+  }
+  if (static_cast<int32_t>(seq_lens.size()) != B || static_cast<int32_t>(prompt_rows.size()) != B) {
+    throw std::invalid_argument("submit_slow_obs_batch expects seq_lens and prompt_rows of length B");
+  }
+
+  std::vector<int32_t> sorted_unique = stream_ids;
+  for (int32_t i = 0; i < B; ++i) {
+    const int32_t s = stream_ids[i];
+    if (s < 0 || s >= num_streams_) {
+      throw std::out_of_range("stream_id out of range in submit_slow_obs_batch");
+    }
+    const int32_t sl = seq_lens[i];
+    if (sl < 1 || sl > slow_frame_seq_len_) {
+      throw std::invalid_argument("submit_slow_obs_batch seq_len out of range [1, slow_frame_seq_len]");
+    }
+    const auto& f_tsc = fast_shards_[fast_shard_of_[s]]->tsc;
+    if (f_tsc && sl < slow_frame_seq_len_ && f_tsc->max_seq_len() > slow_frame_seq_len_) {
+      throw std::invalid_argument(
+          "submit_slow_obs_batch: variable seq_len < slow_frame_seq_len is unsupported when window_frames > 1");
+    }
+    if (prompt_rows[i] < 0) {
+      throw std::invalid_argument("submit_slow_obs_batch prompt_row must be >= 0");
+    }
+    auto expected_slow_shape = slow_replicas_[slow_replica_of_[s]]->per_stream_slow_obs.sizes().slice(1);
+    if (obs_batch.sizes().slice(1) != expected_slow_shape) {
+      throw std::invalid_argument(
+          "submit_slow_obs_batch shape mismatch: expected " + c10::str(expected_slow_shape) + ", got " +
+          c10::str(obs_batch.sizes().slice(1)));
+    }
+  }
+  std::sort(sorted_unique.begin(), sorted_unique.end());
+  sorted_unique.erase(std::unique(sorted_unique.begin(), sorted_unique.end()), sorted_unique.end());
+  if (static_cast<int32_t>(sorted_unique.size()) != B) {
+    throw std::invalid_argument("submit_slow_obs_batch stream_ids must not contain duplicates");
+  }
+
+  std::vector<int32_t> sorted_replicas;
+  sorted_replicas.reserve(B);
+  for (int32_t s : sorted_unique) {
+    sorted_replicas.push_back(slow_replica_of_[s]);
+  }
+  std::sort(sorted_replicas.begin(), sorted_replicas.end());
+  sorted_replicas.erase(std::unique(sorted_replicas.begin(), sorted_replicas.end()), sorted_replicas.end());
+
+  std::vector<std::unique_lock<std::mutex>> rep_locks;
+  rep_locks.reserve(sorted_replicas.size());
+  for (int32_t r : sorted_replicas) {
+    rep_locks.emplace_back(slow_replicas_[r]->batch_submit_mu);
+  }
+
+  std::vector<std::unique_lock<std::mutex>> locks;
+  locks.reserve(sorted_unique.size());
+  for (int32_t s : sorted_unique) {
+    locks.emplace_back(ingress_[s]->mu);
+  }
+
+  uint64_t drops = 0;
+  for (int32_t i = 0; i < B; ++i) {
+    const int32_t s = stream_ids[i];
+    ingest_slow_obs_locked(s, obs_batch[i], seq_lens[i], prompt_rows[i]);
+    if (ingress_[s]->slow_pending) {
+      drops++;
+    }
+    ingress_[s]->pending_prompt_row = prompt_rows[i];
+    ingress_[s]->slow_pending = true;
+    ingress_[s]->slow_batch_hint = true;
+    ingress_[s]->slow_t_obs_ns = t_obs_ns;
+    ingress_[s]->slow_seq_len = seq_lens[i];
+  }
+  locks.clear();
+  rep_locks.clear();
+
+  if (drops > 0) {
+    std::lock_guard<std::mutex> tlk(telem_mu_);
+    telem_.slow_coalesced_drops += drops;
+  }
 }
 
 void TimeAwareScheduler::ingest_fast_obs_locked(int32_t stream_id, const torch::Tensor& fast_obs) {
@@ -1068,7 +1169,7 @@ void TimeAwareScheduler::push_pkt_slot(SlowReplica& rep, int32_t slot) {
   rep.free_pkt_slots.push_back(slot);
 }
 
-void TimeAwareScheduler::abort_packet_writes(SlowReplica& /*rep*/, PipelinePacket& pkt) {
+void TimeAwareScheduler::abort_packet_writes(SlowReplica& /*rep*/, PipelinePacket& pkt, bool requeue) {
   if (pkt.dst_slots_allocated) {
     for (size_t f = 0; f < fast_shards_.size(); ++f) {
       if (!pkt.shard_dst_slots[f].empty()) {
@@ -1081,8 +1182,20 @@ void TimeAwareScheduler::abort_packet_writes(SlowReplica& /*rep*/, PipelinePacke
     }
     pkt.dst_slots_allocated = false;
   }
-  for (int32_t g_s : pkt.global_ids) {
+  for (int32_t i = 0; i < pkt.real_slow_count; ++i) {
+    const int32_t g_s = pkt.global_ids[i];
     std::lock_guard<std::mutex> lk(ingress_[g_s]->mu);
+    if (requeue) {
+      if (!ingress_[g_s]->slow_pending && pkt.prompt_slot_ids[i] >= 0) {
+        ingress_[g_s]->slow_pending = true;
+        ingress_[g_s]->pending_prompt_row = pkt.prompt_slot_ids[i];
+        ingress_[g_s]->slow_t_obs_ns = pkt.tobs_ns[i];
+        ingress_[g_s]->slow_seq_len = pkt.seqlens[i];
+      }
+    } else if (!ingress_[g_s]->slow_pending) {
+      ingress_[g_s]->slow_t_obs_ns =
+          ingress_[g_s]->has_published_slow ? ingress_[g_s]->last_pub_slow_t_obs_ns : 0;
+    }
     ingress_[g_s]->slow_inflight = false;
     ingress_[g_s]->inflight_prompt_row = -1;
   }
@@ -1217,12 +1330,15 @@ void TimeAwareScheduler::reset_all_streams(c10::optional<torch::Tensor> init_pos
   for (int32_t s = 0; s < num_streams_; ++s) {
     std::lock_guard<std::mutex> lk(ingress_[s]->mu);
     ingress_[s]->slow_pending = false;
+    ingress_[s]->slow_batch_hint = false;
     ingress_[s]->slow_inflight = false;
     ingress_[s]->inflight_prompt_row = -1;
     ingress_[s]->pending_prompt_row = -1;
     ingress_[s]->slow_t_obs_ns = 0;
     ingress_[s]->expected_slow_t_obs_ns = 0;
     ingress_[s]->fast_pending = false;
+    ingress_[s]->fast_inflight = false;
+    ingress_[s]->has_committed_fast = false;
     ingress_[s]->fast_t_obs_ns = 0;
     ingress_[s]->fast_wait_since_ns = 0;
     ingress_[s]->last_committed_fast_t_obs_ns = 0;
@@ -1513,6 +1629,7 @@ void TimeAwareScheduler::execute_fast_batch(
       std::lock_guard<std::mutex> lk(ingress_[g_s]->mu);
       fs.h_fast_tobs[i] = ingress_[g_s]->fast_t_obs_ns;
       ingress_[g_s]->fast_pending = false;
+      ingress_[g_s]->fast_inflight = true;
       DUORT_SCHED_CUDA_CHECK(cudaStreamWaitEvent(raw_exec, fs.fast_ingest_events[l_s], 0));
       DUORT_SCHED_CUDA_CHECK(cudaMemcpyAsync(
           static_cast<char*>(fs.fast_obs_static.data_ptr()) + i * fast_elem_bytes,
@@ -1592,7 +1709,19 @@ void TimeAwareScheduler::execute_fast_batch(
   DUORT_SCHED_CUDA_CHECK(cudaEventElapsedTime(&fast_ms, fs.fast_start_event, fs.fast_done_event));
   const int64_t gpu_exec_ns = static_cast<int64_t>(fast_ms * 1e6);
   wait_until_logical_ns(now_ns + gpu_exec_ns);
-  if (!running_.load(std::memory_order_relaxed)) return;
+  if (!running_.load(std::memory_order_relaxed)) {
+    for (int32_t i = 0; i < take_fast_count; ++i) {
+      const int32_t g_s = pending_fast[i].global_id;
+      std::lock_guard<std::mutex> lk(ingress_[g_s]->mu);
+      if (!ingress_[g_s]->fast_pending) {
+        ingress_[g_s]->fast_pending = true;
+        ingress_[g_s]->fast_t_obs_ns = fs.h_fast_tobs[i];
+        ingress_[g_s]->fast_wait_since_ns = pending_fast[i].wait_since_ns;
+      }
+      ingress_[g_s]->fast_inflight = false;
+    }
+    return;
+  }
   const int64_t t_post_wait_ns = steady_now_ns();
   const int64_t t_done_ns = this->now_ns();
   auto out_slice = fs.fast_out_static.slice(0, 0, take_fast_count);
@@ -1608,8 +1737,9 @@ void TimeAwareScheduler::execute_fast_batch(
   for (int32_t i = 0; i < take_fast_count; ++i) {
     const int32_t g_s = pending_fast[i].global_id;
     std::lock_guard<std::mutex> lk(ingress_[g_s]->mu);
-    ingress_[g_s]->last_committed_fast_t_obs_ns =
-        std::max(ingress_[g_s]->last_committed_fast_t_obs_ns, fs.h_fast_tobs[i]);
+    ingress_[g_s]->fast_inflight = false;
+    ingress_[g_s]->last_committed_fast_t_obs_ns = fs.h_fast_tobs[i];
+    ingress_[g_s]->has_committed_fast = true;
   }
 
   const int64_t obs_fast_ns = (t_pre_wait_ns - t_step_start_ns) + (steady_now_ns() - t_post_wait_ns);
@@ -1658,6 +1788,7 @@ void TimeAwareScheduler::colocated_shard_loop(int32_t shard_idx) {
   std::vector<int32_t> active_slow_local_ids;
   std::vector<int64_t> active_slow_tobs;
   std::vector<int32_t> active_slow_seqlens;
+  std::vector<int32_t> active_slow_prompt_rows;
   std::vector<int32_t> active_slow_global_slots;
   int32_t real_slow_count = 0;
 
@@ -1742,8 +1873,18 @@ void TimeAwareScheduler::colocated_shard_loop(int32_t shard_idx) {
       }
     }
 
-    const auto select_slow_bucket = [&](int32_t pending_cnt, bool has_cold) -> int32_t {
+    const auto select_slow_bucket = [&](int32_t pending_cnt, bool has_cold, bool has_batch_hint) -> int32_t {
       const int32_t capped = std::min(pending_cnt, slow_batch_size_);
+      if (has_batch_hint) {
+        int32_t bkt = stg.sorted_slow_buckets.back();
+        for (int32_t b_s : stg.sorted_slow_buckets) {
+          if (b_s >= capped) {
+            bkt = b_s;
+            break;
+          }
+        }
+        return bkt;
+      }
       int32_t bkt = stg.sorted_slow_buckets.front();
       if (has_cold || pending_cnt >= slow_batch_size_) {
         for (int32_t b_s : stg.sorted_slow_buckets) {
@@ -1809,18 +1950,23 @@ void TimeAwareScheduler::colocated_shard_loop(int32_t shard_idx) {
         int64_t aoi_ns;
         int64_t t_obs_ns;
         bool cold_start;
+        bool batch_hint;
       };
       std::vector<SlowCand> cands;
-      for (int32_t i = 0; i < local_n; ++i) {
-        const int32_t g_s = rep.global_stream_ids[i];
-        std::lock_guard<std::mutex> lk(ingress_[g_s]->mu);
-        if (ingress_[g_s]->slow_pending) {
-          cands.push_back(SlowCand{
-              i,
-              g_s,
-              now_ns - ingress_[g_s]->last_pub_slow_t_obs_ns,
-              ingress_[g_s]->slow_t_obs_ns,
-              !ingress_[g_s]->has_published_slow});
+      {
+        std::lock_guard<std::mutex> blk(rep.batch_submit_mu);
+        for (int32_t i = 0; i < local_n; ++i) {
+          const int32_t g_s = rep.global_stream_ids[i];
+          std::lock_guard<std::mutex> lk(ingress_[g_s]->mu);
+          if (ingress_[g_s]->slow_pending) {
+            cands.push_back(SlowCand{
+                i,
+                g_s,
+                now_ns - ingress_[g_s]->last_pub_slow_t_obs_ns,
+                ingress_[g_s]->slow_t_obs_ns,
+                !ingress_[g_s]->has_published_slow,
+                ingress_[g_s]->slow_batch_hint});
+          }
         }
       }
 
@@ -1830,14 +1976,23 @@ void TimeAwareScheduler::colocated_shard_loop(int32_t shard_idx) {
           if (a.aoi_ns != b.aoi_ns) return a.aoi_ns > b.aoi_ns;
           return a.t_obs_ns < b.t_obs_ns;
         });
+        bool any_batch_hint = false;
+        for (const auto& c : cands) {
+          if (c.batch_hint) {
+            any_batch_hint = true;
+            break;
+          }
+        }
         const int32_t capped_slow = std::min(static_cast<int32_t>(cands.size()), slow_batch_size_);
-        active_slow_bucket = select_slow_bucket(static_cast<int32_t>(cands.size()), cands[0].cold_start);
+        active_slow_bucket = select_slow_bucket(
+            static_cast<int32_t>(cands.size()), cands[0].cold_start, any_batch_hint);
         real_slow_count = std::min(capped_slow, active_slow_bucket);
 
         active_slow_global_ids.assign(active_slow_bucket, cands[0].global_id);
         active_slow_local_ids.assign(active_slow_bucket, cands[0].local_id);
         active_slow_tobs.assign(active_slow_bucket, cands[0].t_obs_ns);
         active_slow_seqlens.assign(active_slow_bucket, slow_frame_seq_len_);
+        active_slow_prompt_rows.assign(active_slow_bucket, -1);
         active_slow_global_slots.assign(active_slow_bucket, -1);
 
         while (true) {
@@ -1859,11 +2014,13 @@ void TimeAwareScheduler::colocated_shard_loop(int32_t shard_idx) {
           active_slow_tobs[i] = ingress_[g_s]->slow_t_obs_ns;
           active_slow_seqlens[i] = ingress_[g_s]->slow_seq_len;
           const int32_t picked_row = ingress_[g_s]->pending_prompt_row;
+          active_slow_prompt_rows[i] = picked_row;
           ingress_[g_s]->inflight_prompt_row = picked_row;
           stg.h_slow_tobs[i] = active_slow_tobs[i];
           stg.h_slow_stream_ids[i] = picked_row;
           stg.h_slow_seqlens[i] = active_slow_seqlens[i];
           ingress_[g_s]->slow_pending = false;
+          ingress_[g_s]->slow_batch_hint = false;
           ingress_[g_s]->slow_inflight = true;
           DUORT_SCHED_CUDA_CHECK(cudaStreamWaitEvent(raw_exec, rep.slow_ingest_events[l_s], 0));
           DUORT_SCHED_CUDA_CHECK(cudaMemcpyAsync(
@@ -1951,6 +2108,12 @@ void TimeAwareScheduler::colocated_shard_loop(int32_t shard_idx) {
     for (int32_t i = 0; i < real_slow_count; ++i) {
       const int32_t g_s = active_slow_global_ids[i];
       std::lock_guard<std::mutex> lk(ingress_[g_s]->mu);
+      if (!ingress_[g_s]->slow_pending && active_slow_prompt_rows[i] >= 0) {
+        ingress_[g_s]->slow_pending = true;
+        ingress_[g_s]->pending_prompt_row = active_slow_prompt_rows[i];
+        ingress_[g_s]->slow_t_obs_ns = active_slow_tobs[i];
+        ingress_[g_s]->slow_seq_len = active_slow_seqlens[i];
+      }
       ingress_[g_s]->slow_inflight = false;
       ingress_[g_s]->inflight_prompt_row = -1;
     }
@@ -2041,16 +2204,19 @@ void TimeAwareScheduler::slow_disagg_stage_loop(int32_t replica_idx, int32_t sta
     if (stage_idx == 0) {
       const int64_t now_ns = this->now_ns();
       cands.clear();
-      for (int32_t i = 0; i < local_r_n; ++i) {
-        const int32_t g_s = rep.global_stream_ids[i];
-        std::lock_guard<std::mutex> lk(ingress_[g_s]->mu);
-        if (ingress_[g_s]->slow_pending && !ingress_[g_s]->slow_inflight) {
-          cands.push_back(SlowCand{
-              i,
-              g_s,
-              now_ns - ingress_[g_s]->last_pub_slow_t_obs_ns,
-              ingress_[g_s]->slow_t_obs_ns,
-              !ingress_[g_s]->has_published_slow});
+      {
+        std::lock_guard<std::mutex> blk(rep.batch_submit_mu);
+        for (int32_t i = 0; i < local_r_n; ++i) {
+          const int32_t g_s = rep.global_stream_ids[i];
+          std::lock_guard<std::mutex> lk(ingress_[g_s]->mu);
+          if (ingress_[g_s]->slow_pending && !ingress_[g_s]->slow_inflight) {
+            cands.push_back(SlowCand{
+                i,
+                g_s,
+                now_ns - ingress_[g_s]->last_pub_slow_t_obs_ns,
+                ingress_[g_s]->slow_t_obs_ns,
+                !ingress_[g_s]->has_published_slow});
+          }
         }
       }
       if (cands.empty()) {
@@ -2112,6 +2278,7 @@ void TimeAwareScheduler::slow_disagg_stage_loop(int32_t replica_idx, int32_t sta
         pkt.shard_tobs_ns[f].push_back(picked_tobs_ns);
         pkt.shard_seqlens[f].push_back(picked_seq_len);
         ingress_[g_s]->slow_pending = false;
+        ingress_[g_s]->slow_batch_hint = false;
         ingress_[g_s]->slow_inflight = true;
         DUORT_SCHED_CUDA_CHECK(cudaStreamWaitEvent(raw_exec, rep.slow_ingest_events[l_s], 0));
         DUORT_SCHED_CUDA_CHECK(cudaMemcpyAsync(
@@ -2227,12 +2394,6 @@ void TimeAwareScheduler::slow_disagg_stage_loop(int32_t replica_idx, int32_t sta
         g->replay();
       }
 
-      if (stg.has_tsc_writes) {
-        for (int32_t i = 0; i < pkt.real_slow_count; ++i) {
-          stg.slow_tsc->publish_write(
-              pkt.local_slow_ids[i], src_slots[i], pkt.tobs_ns[i], pkt.seqlens[i], raw_exec);
-        }
-      }
       DUORT_SCHED_CUDA_CHECK(cudaEventRecord(stg.slice_done_event, raw_exec));
       while (true) {
         cudaError_t st = cudaEventQuery(stg.slice_done_event);
@@ -2244,9 +2405,18 @@ void TimeAwareScheduler::slow_disagg_stage_loop(int32_t replica_idx, int32_t sta
       DUORT_SCHED_CUDA_CHECK(cudaEventElapsedTime(&stg_ms, stg.slice_start_event, stg.slice_done_event));
       wait_until_logical_ns(stg_start_logical_ns + static_cast<int64_t>(stg_ms * 1e6));
       if (!running_.load(std::memory_order_relaxed)) {
+        if (stg.has_tsc_writes && !src_slots.empty()) {
+          stg.slow_tsc->abort_write_batch(src_slots, nullptr);
+        }
         abort_packet_writes(rep, pkt);
         push_pkt_slot(rep, pkt.pkt_slot);
         break;
+      }
+      if (stg.has_tsc_writes) {
+        for (int32_t i = 0; i < pkt.real_slow_count; ++i) {
+          stg.slow_tsc->publish_write(
+              pkt.local_slow_ids[i], src_slots[i], pkt.tobs_ns[i], pkt.seqlens[i], raw_exec);
+        }
       }
     }
 
@@ -2468,7 +2638,7 @@ void TimeAwareScheduler::slow_disagg_stage_loop(int32_t replica_idx, int32_t sta
         push_pkt_slot(rep, pkt.pkt_slot);
       }
     } catch (...) {
-      abort_packet_writes(rep, pkt);
+      abort_packet_writes(rep, pkt, /*requeue=*/false);
       push_pkt_slot(rep, pkt.pkt_slot);
       throw;
     }

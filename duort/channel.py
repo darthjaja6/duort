@@ -1,8 +1,9 @@
 import atexit
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 import math
 import time
-from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
 import weakref
 import torch
 import torch.nn as nn
@@ -741,6 +742,7 @@ class Engine:
         rtc_inpaint: Optional[bool] = None,
         interpolate_actions: bool = True,
         anchor_to_slow_obs: bool = False,
+        num_tsc_readers: int = 1,
     ) -> None:
         """Constructs a DuoRT serving engine from ``model`` (HF repo ID or path), ``(slow, fast)`` modules, or ``@engine.stage``.
 
@@ -754,6 +756,8 @@ class Engine:
         """
         if num_streams < 1:
             raise ValueError(f"num_streams must be >= 1, got {num_streams}")
+        if num_tsc_readers < 1:
+            raise ValueError(f"num_tsc_readers must be >= 1, got {num_tsc_readers}")
         n_sources = int(model is not None) + int(deployment is not None) + int(slow is not None or fast is not None)
         if n_sources > 1:
             raise ValueError("Pass at most one of 'model=...', 'deployment=...', or '(slow=..., fast=...)'")
@@ -773,6 +777,7 @@ class Engine:
         self._rtc_inpaint_override: Optional[bool] = None if rtc_inpaint is None else bool(rtc_inpaint)
         self.interpolate_actions = bool(interpolate_actions)
         self.anchor_to_slow_obs = bool(anchor_to_slow_obs)
+        self.num_tsc_readers = int(num_tsc_readers)
         if self._rtc_inpaint_override is True and self.anchor_to_slow_obs:
             raise ValueError(
                 "rtc_inpaint=True cannot be combined with anchor_to_slow_obs=True; "
@@ -787,6 +792,7 @@ class Engine:
         self.fast_tscs: List[object] = []
         self.fast_rtcs: List[object] = []
         self.slow_tscs: List[List[Optional[object]]] = []
+        self._shard_valid_buckets: List[Tuple[int, ...]] = []
         self.scheduler = None
         self.disaggregated: bool = False
         self.active_slow_devices: List[List[int]] = []
@@ -1202,6 +1208,7 @@ class Engine:
         self._retained_tensors.clear()
         self.fast_tscs.clear()
         self.fast_rtcs.clear()
+        self._shard_valid_buckets.clear()
         self.slow_tscs = [[None for _ in range(P)] for _ in range(R)]
 
         # 1. Probe Slow stage(s) to verify TSC writes, layer ownership, and inter-stage activation specs
@@ -1326,16 +1333,17 @@ class Engine:
                 inflight_writer_frames = b_slow * frame_pages
             else:
                 inflight_writer_frames = min(n_f, R * P * b_slow) * frame_pages
+            num_tsc_readers = self.num_tsc_readers
             f_max_pages = (
                 n_f * max_pages_per_slot
                 + inflight_writer_frames
-                + min(n_f, max_b_f) * max_pages_per_slot
+                + num_tsc_readers * min(n_f, max_b_f) * max_pages_per_slot
             )
             total_tsc_pages += f_max_pages
 
             tsc_f = _duort_C.TemporalStateCache(
                 num_streams=n_f,
-                num_readers=1,
+                num_readers=num_tsc_readers,
                 max_pages=f_max_pages,
                 num_layers=ch.layers,
                 page_size=ch.page_size,
@@ -1745,6 +1753,7 @@ class Engine:
                     f_pt_st.fill_(-1)
                     f_seq_st.zero_()
                     rtc_f.reset_all()
+            self._shard_valid_buckets = list(shard_valid_buckets)
         finally:
             global_hook.remove()
             self.scheduler.abort_active_captures()
@@ -1779,6 +1788,8 @@ class Engine:
             self.calibration_info = self.compile_and_calibrate()
             self.scheduler.reset_all_streams(None)
         if not self._running:
+            for d in self.all_devices:
+                torch.cuda.synchronize(d)
             self.scheduler.start()
             self._running = True
             _ACTIVE_ENGINES.add(self)
@@ -1932,19 +1943,14 @@ class Engine:
         """Pauses the scheduler, updates the shared robot state buffer on all Slow replicas, and resumes."""
         if self.deployment is None:
             raise RuntimeError("set_state() requires an Engine constructed with model=... or (slow=..., fast=...)")
-        was_running = self._running
-        if was_running and self.scheduler is not None:
-            self.scheduler.stop()
-            self._running = False
-        try:
+        with self.paused():
             for rep in self.deployment.slow_replicas:
                 rep[0].set_state(state)  # type: ignore[attr-defined]
-            for pipe in self.active_slow_devices:
-                torch.cuda.synchronize(pipe[0])
-        finally:
-            if was_running and self.scheduler is not None:
-                self.scheduler.start()
-                self._running = True
+                t = next(rep[0].parameters(), None)
+                if t is None:
+                    t = next(rep[0].buffers(), None)
+                if t is not None and t.is_cuda:
+                    torch.cuda.synchronize(t.device)
 
     def now_ns(self) -> int:
         return self._require_compiled().now_ns()
@@ -2029,16 +2035,32 @@ class Engine:
             t_obs_ns = sched.now_ns()
         R = len(self.active_slow_devices)
         for r, pipe in enumerate(self.active_slow_devices):
+            r_sids = list(range(r, self.num_streams, R))
+            if not r_sids:
+                continue
             shard_obs = _to_bf16_obs(obs_batch[r::R], "push_slow_batch", device=f"cuda:{pipe[0]}")
-            for idx, s in enumerate(range(r, self.num_streams, R)):
-                stg0 = self._slow_stage0_for_stream(s)
-                if stg0 is not None:
-                    with stg0.stream_prompt_lock(s):
-                        meta_seq, meta_slot = stg0.get_stream_prompt_meta(s)
-                        sched.submit_slow_obs(s, t_obs_ns, shard_obs[idx], meta_seq, meta_slot)
-                else:
-                    meta_seq, meta_slot = self._resolve_stream_prompt_meta(s)
-                    sched.submit_slow_obs(s, t_obs_ns, shard_obs[idx], meta_seq, meta_slot)
+            stg0 = self._slow_stage0_for_stream(r_sids[0])
+            if stg0 is not None:
+                with ExitStack() as stack:
+                    for sid in r_sids:
+                        stack.enter_context(stg0.stream_prompt_lock(sid))
+                    metas = [stg0.get_stream_prompt_meta(sid) for sid in r_sids]
+                    sched.submit_slow_obs_batch(
+                        r_sids,
+                        t_obs_ns,
+                        shard_obs,
+                        [m[0] for m in metas],
+                        [m[1] for m in metas],
+                    )
+            else:
+                metas = [self._resolve_stream_prompt_meta(sid) for sid in r_sids]
+                sched.submit_slow_obs_batch(
+                    r_sids,
+                    t_obs_ns,
+                    shard_obs,
+                    [m[0] for m in metas],
+                    [m[1] for m in metas],
+                )
         return t_obs_ns
 
     def publish_remote_hidden(self, stream_id: int, hidden: torch.Tensor, t_obs_ns: int) -> bool:
@@ -2185,3 +2207,239 @@ class Engine:
             time.sleep(0.0005)
 
         return sched.read_stream_chunk(stream_id, cpu)
+
+    def pause(self) -> bool:
+        """Stops background C++ scheduler threads and synchronizes engine GPUs without releasing CUDA Graphs."""
+        was_running = self._running
+        if was_running and self.scheduler is not None:
+            self.scheduler.stop()
+            self._running = False
+        for d in self.all_devices:
+            torch.cuda.synchronize(d)
+        return was_running
+
+    def resume(self) -> None:
+        """Restarts background C++ scheduler threads after ``pause()``."""
+        sched = self._require_compiled()
+        if not self._running:
+            for d in self.all_devices:
+                torch.cuda.synchronize(d)
+            sched.start()
+            self._running = True
+            _ACTIVE_ENGINES.add(self)
+
+    @contextmanager
+    def paused(self) -> Iterator[None]:
+        """Context manager quiescing background scheduler execution."""
+        was_running = self.pause()
+        try:
+            yield
+        finally:
+            if was_running:
+                self.resume()
+
+    def _normalize_batch_streams(self, batch_size: int, stream_ids: Optional[Sequence[int]]) -> List[int]:
+        if batch_size < 1 or batch_size > self.num_streams:
+            raise ValueError(
+                f"Batch size {batch_size} must be in [1, num_streams={self.num_streams}]"
+            )
+        if stream_ids is None:
+            return list(range(batch_size))
+        sids: List[int] = []
+        for s in stream_ids:
+            if not isinstance(s, int) or isinstance(s, bool):
+                raise TypeError(f"stream_id must be an int, got {type(s).__name__}")
+            sids.append(s)
+        if len(sids) != batch_size:
+            raise ValueError(f"Expected {batch_size} stream_ids, got {len(sids)}")
+        if len(set(sids)) != batch_size:
+            raise ValueError(f"stream_ids must be distinct, got {sids}")
+        for s in sids:
+            if s < 0 or s >= self.num_streams:
+                raise IndexError(f"stream_id {s} out of range [0, {self.num_streams})")
+        return sids
+
+    def _prepare_slow_for_batch(
+        self,
+        sids: List[int],
+        slow_obs: Optional[torch.Tensor],
+        prompts: Optional[Sequence[Union[str, Sequence[int], torch.Tensor]]],
+        states: Optional[Union[Sequence[Any], torch.Tensor]],
+        *,
+        wait_slow: bool,
+        deadline: float,
+        timeout_s: float,
+    ) -> None:
+        sched = self._require_compiled()
+        B = len(sids)
+        if states is not None and prompts is None:
+            raise ValueError("prompts must be provided alongside states")
+        if prompts is not None:
+            if isinstance(prompts, (str, bytes)):
+                raise TypeError("prompts must be a sequence of per-stream prompts, not a single str/bytes")
+            if states is not None and isinstance(states, (str, bytes)):
+                raise TypeError("states must be a sequence or tensor of per-stream states, not str/bytes")
+            if slow_obs is None:
+                raise ValueError("slow_obs is required when prompts or states are provided")
+            if len(prompts) != B:
+                raise ValueError(f"Expected {B} prompts, got {len(prompts)}")
+            if states is not None and len(states) != B:
+                raise ValueError(f"Expected {B} states, got {len(states)}")
+
+        missing_slow = [sid for sid in sids if not sched.stream_has_slow(sid)]
+        if slow_obs is not None:
+            if not (slow_obs.is_floating_point() or slow_obs.dtype == torch.uint8):
+                raise TypeError(
+                    f"slow_obs expects a floating-point (or uint8 image) tensor, got {slow_obs.dtype}"
+                )
+            expected_shape = (B, *self.slow_obs_shape)
+            if slow_obs.shape != expected_shape:
+                raise ValueError(f"Expected slow_obs of shape {expected_shape}, got {tuple(slow_obs.shape)}")
+            R = len(self.active_slow_devices)
+            if R == 0:
+                raise RuntimeError("slow_obs passed to Fast-only Engine without a local Slow stage")
+            must_wait = wait_slow or bool(missing_slow)
+            push_indices = (
+                list(range(B))
+                if must_wait
+                else [i for i, sid in enumerate(sids) if self.should_refresh_slow(sid)]
+            )
+            if prompts is not None:
+                for i in push_indices:
+                    kw: Dict[str, Any] = {"stream_id": sids[i]}
+                    if states is not None:
+                        kw["state"] = states[i]
+                    self.set_prompt(prompts[i], **kw)
+            if push_indices:
+                t_slow_ns = sched.now_ns()
+                for r, pipe in enumerate(self.active_slow_devices):
+                    r_pairs = [(i, sids[i]) for i in push_indices if (sids[i] % R) == r]
+                    if not r_pairs:
+                        continue
+                    r_idx = [p[0] for p in r_pairs]
+                    r_sids = [p[1] for p in r_pairs]
+                    shard_obs = _to_bf16_obs(slow_obs[r_idx], "slow_obs", device=f"cuda:{pipe[0]}")
+                    stg0 = self._slow_stage0_for_stream(r_sids[0])
+                    if stg0 is not None:
+                        with ExitStack() as stack:
+                            for sid in sorted(r_sids):
+                                stack.enter_context(stg0.stream_prompt_lock(sid))
+                            metas = [stg0.get_stream_prompt_meta(sid) for sid in r_sids]
+                            sched.submit_slow_obs_batch(
+                                r_sids,
+                                t_slow_ns,
+                                shard_obs,
+                                [m[0] for m in metas],
+                                [m[1] for m in metas],
+                            )
+                    else:
+                        metas = [self._resolve_stream_prompt_meta(sid) for sid in r_sids]
+                        sched.submit_slow_obs_batch(
+                            r_sids,
+                            t_slow_ns,
+                            shard_obs,
+                            [m[0] for m in metas],
+                            [m[1] for m in metas],
+                        )
+                if must_wait:
+                    for sid in sids:
+                        while not sched.stream_slow_settled_since(sid, t_slow_ns):
+                            if time.monotonic() >= deadline:
+                                raise TimeoutError(
+                                    f"Timed out after {timeout_s:.1f}s waiting for Slow publish on stream {sid}"
+                                )
+                            time.sleep(0.0005)
+        elif missing_slow or wait_slow:
+            raise RuntimeError(
+                "slow_obs is required when wait_slow=True or when target streams have no published Slow state"
+            )
+
+    def infer_batch(
+        self,
+        slow_obs: Optional[torch.Tensor] = None,
+        fast_obs: Optional[torch.Tensor] = None,
+        *,
+        prompts: Optional[Sequence[Union[str, Sequence[int], torch.Tensor]]] = None,
+        states: Optional[Union[Sequence[Any], torch.Tensor]] = None,
+        stream_ids: Optional[Sequence[int]] = None,
+        wait_slow: bool = True,
+        cpu: bool = True,
+        timeout_s: float = 10.0,
+    ) -> torch.Tensor:
+        """Generates ``[B, horizon_steps, action_dim]`` action chunks synchronously across ``1 <= B <= num_streams``.
+
+        When ``wait_slow=False`` on initialized streams, ``slow_obs`` (along with any accompanying ``prompts`` /
+        ``states``) is sampled asynchronously only for streams due under ``should_refresh_slow()``; pass
+        ``wait_slow=True`` (or call ``set_prompt()`` + ``push_slow()``) to force an immediate Slow update.
+        """
+        sched = self._require_compiled()
+        assert self._fast_spec is not None
+        if not self._running:
+            raise RuntimeError("Engine must be started before calling infer_batch()")
+        if sched.is_clock_paused():
+            raise RuntimeError("Cannot call infer_batch() while engine clock is paused")
+
+        if slow_obs is not None:
+            if slow_obs.ndim < 1:
+                raise ValueError(f"Expected slow_obs with batch dimension, got shape {tuple(slow_obs.shape)}")
+            B = int(slow_obs.size(0))
+        elif fast_obs is not None:
+            if fast_obs.ndim < 1:
+                raise ValueError(f"Expected fast_obs with batch dimension, got shape {tuple(fast_obs.shape)}")
+            B = int(fast_obs.size(0))
+        elif stream_ids is not None:
+            B = len(stream_ids)
+        else:
+            B = self.num_streams
+
+        sids = self._normalize_batch_streams(B, stream_ids)
+        if fast_obs is not None:
+            if self._fast_spec.fast_obs_is_noise:
+                if not fast_obs.is_floating_point():
+                    raise TypeError(f"fast_obs noise expects a floating-point tensor, got {fast_obs.dtype}")
+            elif not (fast_obs.is_floating_point() or fast_obs.dtype == torch.uint8):
+                raise TypeError(
+                    f"fast_obs expects a floating-point (or uint8 image) tensor, got {fast_obs.dtype}"
+                )
+            exp_f = (B, *self.fast_obs_shape)
+            if fast_obs.shape != exp_f:
+                raise ValueError(f"Expected fast_obs of shape {exp_f}, got {tuple(fast_obs.shape)}")
+        elif not self._fast_spec.fast_obs_is_noise:
+            raise ValueError(
+                "fast_obs is required for this model because its Fast stage consumes state rather than flow noise"
+            )
+
+        deadline = time.monotonic() + float(timeout_s)
+        self._prepare_slow_for_batch(
+            sids, slow_obs, prompts, states, wait_slow=wait_slow, deadline=deadline, timeout_s=timeout_s
+        )
+
+        t_fast_ns = sched.now_ns()
+        F = len(self.active_fast_devices)
+        for f, f_dev in enumerate(self.active_fast_devices):
+            f_pairs = [(i, sids[i]) for i in range(B) if (sids[i] % F) == f]
+            if not f_pairs:
+                continue
+            f_idx = [p[0] for p in f_pairs]
+            f_sids = [p[1] for p in f_pairs]
+            if fast_obs is None:
+                shard_obs = torch.randn(
+                    (len(f_sids), *self.fast_obs_shape), dtype=torch.bfloat16, device=f"cuda:{f_dev}"
+                )
+            else:
+                shard_obs = _to_bf16_obs(fast_obs[f_idx], "fast_obs", device=f"cuda:{f_dev}")
+            sched.submit_fast_obs_batch(f_sids, t_fast_ns, shard_obs)
+
+        for sid in sids:
+            while not sched.stream_fast_committed_since(sid, t_fast_ns):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"Timed out after {timeout_s:.1f}s waiting for Fast chunk on stream {sid}"
+                    )
+                time.sleep(0.0005)
+
+        chunks = [sched.read_stream_chunk(sid, cpu) for sid in sids]
+        if not cpu and len(self.active_fast_devices) > 1:
+            dst_dev = torch.device(f"cuda:{self.active_fast_devices[0]}")
+            chunks = [c if c.device == dst_dev else c.to(dst_dev) for c in chunks]
+        return torch.stack(chunks, dim=0)
