@@ -72,6 +72,17 @@ Static-trained `GR00T-N1.7-LIBERO` (`Qwen3-VL` + `AlternateVL-DiT`; raw logs in 
 | `1x RTX 4090` (`30` Eps, `object`) | 8 | Batched Sync (`K = 8`) | 16.7% (5/30) | 10.0% / 10.0% / 30.0% | 14.74 s (14.99 vs. 9.79 s, 1.53x) | 18.4% | 2.40 | 90.6 / 90.7 ms |
 | `1x RTX 4090` (`30` Eps, `object`) | 8 | **DuoRT** (`K = 4`, `FP8`) | **33.3% (10/30)** | **30.0% / 30.0% / 40.0%** | **13.59 s** | **0.1%** | **6.49 (2.70x)** | **22.9 / 23.0 ms** |
 
+### 1.5 Zero-Retraining `LingBot-VLA2` 6B (`1` vs. `4` Robots, `1x RTX 4090`)
+
+Static-trained [`Fisher-Wang/lingbot-vla-v2-6b-libero-full-step6000`](https://huggingface.co/Fisher-Wang/lingbot-vla-v2-6b-libero-full-step6000) (`6B` Sparse-MoE: `Qwen3-VL-4B` + `32`-expert top-4 Action Expert; `120` balanced episodes across all `4` suites; raw logs in [`libero_dynamic_lingbot_v2_rtx4090.json`](./libero_dynamic_lingbot_v2_rtx4090.json)):
+
+| Robots | System | Success Rate | `0.03 / 0.06 / 0.09 m/s` | Time-to-Success (Paired vs. DuoRT) | Robot Stall | Goodput (`tasks/min`) | Latency (`P50 / P99`) |
+| :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| 1 | Synchronous (`K = 5`) | 15.0% (18/120) | 17.5% / **17.5%** / 10.0% | 39.06 s (45.59 vs. 12.16 s, 3.75x) | 62.4% | 0.12 | 417.4 / 430.0 ms |
+| 1 | **DuoRT** (`K = 5`, `FP8`) | **17.5% (21/120)** | **25.0%** / 15.0% / **12.5%** | **13.49 s** | **0.4%** | **0.38 (3.17x)** | **75.2 / 79.7 ms** |
+| 4 | Batched Sync (`K = 5`) | 13.3% (16/120) | 12.5% / **22.5%** / 5.0% | 28.72 s (22.93 vs. 8.25 s, 2.78x) | 65.9% | 0.40 | 482.1 / 505.4 ms |
+| 4 | **DuoRT** (`K = 5`, `FP8`) | **15.0% (18/120)** | **22.5%** / 12.5% / **10.0%** | **10.15 s** | **0.5%** | **1.32 (3.30x)** | **100.8 / 105.4 ms** |
+
 ## 2. Supported Models Scorecard (`1x RTX 4090`)
 
 `Colocated` Slow + Fast serving (`2 Hz` Slow, `20 Hz` Fast `FP8`, `500 Hz` polling) against a multi-stream `BF16` PyTorch `SDPA` baseline ([`baselines.py`](./baselines.py)):
@@ -86,6 +97,8 @@ Static-trained `GR00T-N1.7-LIBERO` (`Qwen3-VL` + `AlternateVL-DiT`; raw logs in 
 | `nvidia/GR00T-N1.7-3B` (35 ms) | **12.8 ms** vs. 31.6 ms (2.5x) | **8** (**33.9 ms** vs. 75.8 ms, 2.2x) | **8** (**33.9 ms** vs. 75.8 ms) | 4.84 GB | [`json`](./results_gr00t_n17_rtx4090_1gpu.json) |
 | `nvidia/GR00T-N1.5-3B` (25 ms) | **8.8 ms** vs. 24.8 ms (2.8x) | **8** (**24.0 ms** vs. 43.7 ms, 1.8x) | **20** (**31.5 ms** vs. 100.9 ms) | 3.89 GB | [`json`](./results_gr00t_n15_rtx4090_1gpu.json) |
 | `lerobot/smolvla_base` (25 ms) | **8.7 ms** vs. 98.6 ms (11.3x) | **8** (**24.4 ms** vs. 136.1 ms, 5.6x) | **12** (**28.7 ms** vs. 177.9 ms) | 0.98 GB | [`json`](./results_smolvla_rtx4090_1gpu.json) |
+
+6B Sparse-MoE `LingBot-VLA2` (`~75 ms` per `10`-step Fast pass on `1x RTX 4090`) operates closed-loop at `4 Hz` (`K = 5`) across up to `4` concurrent robots with `0` underruns (`75.2–100.8 ms` `P50` vs. `417.4–482.1 ms` synchronous PyTorch; see Section 1.5 above).
 
 ## 3. Multi-GPU Disaggregation & Pipeline Parallelism
 
@@ -152,4 +165,11 @@ python -m benchmarks.eval_libero_dynamic --dyn-repo /path/to/LIBERO-Dynamic \
   --policies sync,duort --streams 1,8 --sync-horizon 8 \
   --slow-every-steps 4 --fast-every-steps 4 --duort-precision fp8 --keep-raw-samples \
   --out-json benchmarks/libero_dynamic_gr00t_n17_object.json
+
+# LingBot-VLA2 6B dynamic manipulation (4 suites, 1 vs. 4 robots on 1x RTX 4090)
+python -m benchmarks.eval_libero_dynamic --dyn-repo /path/to/LIBERO-Dynamic \
+  --checkpoint Fisher-Wang/lingbot-vla-v2-6b-libero-full-step6000 \
+  --suites dynamic --latin-probe --policies sync,duort --streams 1,4 \
+  --sync-horizon 5 --slow-every-steps 5 --fast-every-steps 5 --duort-precision fp8 \
+  --out-json benchmarks/libero_dynamic_lingbot_v2_rtx4090.json
 ```

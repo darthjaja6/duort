@@ -30,7 +30,9 @@ from .config import (
     _QWEN_PAD_ID,
     _QWEN_VISION_END_ID,
     _QWEN_VISION_START_ID,
+    discover_lingbot_post_train_files,
     encode_lingbot_prompt_ids,
+    has_lingbot_visual_input_features,
     resolve_lingbot_tokenizer_repo,
 )
 from .processor import LingBotProcessor
@@ -1718,8 +1720,32 @@ def build_lingbot(
         if checkpoint_dir is None:
             raise ValueError("embodiment_tag requires a checkpoint directory")
         proc = LingBotProcessor.from_checkpoint(config, checkpoint_dir, embodiment_tag=str(embodiment_tag))
-        if "action_dim" not in model_kwargs and proc.out_action_dim is not None:
+        if (
+            "action_dim" not in model_kwargs
+            and proc.out_action_dim is not None
+            and not proc.uses_canonical_action_space
+        ):
             model_kwargs["action_dim"] = proc.out_action_dim
+
+    if checkpoint_dir is not None:
+        pt_meta = discover_lingbot_post_train_files(checkpoint_dir)
+        if pt_meta.ensure_complete(checkpoint_dir) and "action_dim" not in model_kwargs:
+            model_kwargs["action_dim"] = int(config.get("max_action_dim", LingBotConfig.max_action_dim))
+        if (
+            pt_meta.cameras is not None
+            and "num_cameras" not in model_kwargs
+            and "num_cameras" not in config
+            and "cameras" not in config
+            and not has_lingbot_visual_input_features(config)
+        ):
+            model_kwargs["num_cameras"] = len(pt_meta.cameras)
+        if (
+            pt_meta.image_size is not None
+            and "image_size" not in model_kwargs
+            and "image_size" not in config
+            and "img_size" not in config
+        ):
+            model_kwargs["image_size"] = pt_meta.image_size
 
     tok_repo = resolve_lingbot_tokenizer_repo(config, **model_kwargs)
     use_chat = bool(model_kwargs.get("use_qwen3_chat_template", config.get("use_qwen3_chat_template", True)))

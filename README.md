@@ -116,7 +116,7 @@ Below are the latency and concurrency gains across supported models on `1x RTX 4
 | `nvidia/GR00T-N1.5-3B`<br>Eagle2-VLM + Cross-Attn DiT | **8.8 ms** vs. 24.8 ms (2.8x) | **20** (**31.5 ms** vs. 100.9 ms) | 3.89 GB |
 | `lerobot/smolvla_base`<br>SmolVLM2 + SmolLM2 Expert | **8.7 ms** vs. 98.6 ms (11.3x) | **12** (**28.7 ms** vs. 177.9 ms) | 0.98 GB |
 
-DuoRT also serves 6B Sparse-MoE [`robbyant/lingbot-vla-v2-6b`](https://huggingface.co/robbyant/lingbot-vla-v2-6b) (`Qwen3-VL-4B` + `32`-expert `Qwen2` Action Expert) on `1x RTX 4090` in `10.05 GB` `FP8` VRAM (`0` underruns, `26.3 chunks/s` across `2` concurrent robots).
+DuoRT also serves 6B Sparse-MoE [`robbyant/lingbot-vla-v2-6b`](https://huggingface.co/robbyant/lingbot-vla-v2-6b) (`Qwen3-VL-4B` + `32`-expert top-4 Action Expert) in `~10 GB` `FP8` VRAM on `1x RTX 4090`. On `LIBERO-Dynamic` ([`Fisher-Wang/lingbot-vla-v2-6b-libero-full-step6000`](https://huggingface.co/Fisher-Wang/lingbot-vla-v2-6b-libero-full-step6000)), DuoRT lifts success rate across `1` and `4` concurrent robots while cutting robot stall from `62–66%` to `<= 0.5%` and boosting fleet goodput by `3.2–3.3x`.
 
 To integrate a custom System 1 + System 2 model, subclass `SlowBackbone` and `FastHead` ([examples/custom_model.py](./examples/custom_model.py)), or compose custom multi-rate stages with `@engine.stage` ([examples/quickstart.py](./examples/quickstart.py)).
 

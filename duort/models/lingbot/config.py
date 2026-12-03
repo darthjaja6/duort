@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import ast
 from dataclasses import dataclass
+import json
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import yaml
 
 from ..base import validate_fast_precision
 
@@ -21,18 +25,150 @@ DEFAULT_LINGBOT_CAMERAS: Tuple[str, ...] = (
 )
 
 
+@dataclass(frozen=True)
+class LingBotPostTrainMetadata:
+    """Resolved post-training YAML and normalization metadata inside a LingBot-VLA 2.0 checkpoint."""
+
+    data_cfg: Optional[Dict[str, Any]] = None
+    robot_cfg: Optional[Dict[str, Any]] = None
+    norm_stats_path: Optional[Path] = None
+    cameras: Optional[Tuple[str, ...]] = None
+    image_size: Optional[int] = None
+
+    @property
+    def has_any_post_train_files(self) -> bool:
+        return any(x is not None for x in (self.data_cfg, self.robot_cfg, self.norm_stats_path))
+
+    @property
+    def has_complete_post_train_files(self) -> bool:
+        return all(x is not None for x in (self.data_cfg, self.robot_cfg, self.norm_stats_path))
+
+    def ensure_complete(self, ckpt_dir: Path) -> bool:
+        """Validates all-or-nothing post-training metadata presence; returns True when present and complete."""
+        if not self.has_any_post_train_files:
+            return False
+        if not self.has_complete_post_train_files:
+            missing = [
+                label
+                for label, val in (
+                    ("training data YAML", self.data_cfg),
+                    ("robot config YAML", self.robot_cfg),
+                    ("norm_stats.json", self.norm_stats_path),
+                )
+                if val is None
+            ]
+            raise FileNotFoundError(
+                f"Checkpoint {ckpt_dir} has incomplete LingBot post-training metadata "
+                f"(missing {', '.join(missing)})"
+            )
+        return True
+
+
+def has_lingbot_visual_input_features(d: Dict[str, Any]) -> bool:
+    """Returns True when ``config.json`` explicitly declares visual ``input_features``."""
+    in_feats = d.get("input_features", {})
+    if not isinstance(in_feats, dict):
+        return False
+    return any(
+        isinstance(v, dict) and v.get("type") == "VISUAL" and "empty_camera" not in str(k)
+        for k, v in in_feats.items()
+    )
+
+
+def parse_lingbot_yaml_kv_list(entries: Sequence[Any]) -> List[Tuple[str, Any]]:
+    """Parses LingBot ``data.joints`` / ``data.norm_type`` lists of dicts or stringified dicts."""
+    out: List[Tuple[str, Any]] = []
+    for entry in entries:
+        parsed = ast.literal_eval(entry) if isinstance(entry, str) else entry
+        if not isinstance(parsed, dict) or len(parsed) != 1:
+            raise ValueError(f"Expected single-key mapping in LingBot YAML config list, got {entry!r}")
+        k, v = next(iter(parsed.items()))
+        out.append((str(k), v))
+    return out
+
+
+def discover_lingbot_post_train_files(ckpt_dir: Path) -> LingBotPostTrainMetadata:
+    """Discovers ``lingbotvla_cli.yaml`` / ``training/*.yaml`` and LingBot ``norm_stats.json`` if present."""
+    cand_yamls: List[Path] = []
+    for p in (ckpt_dir / "lingbotvla_cli.yaml", ckpt_dir / "robot_config.yaml"):
+        if p.is_file():
+            cand_yamls.append(p)
+    train_dir = ckpt_dir / "training"
+    if train_dir.is_dir():
+        for p in sorted([*train_dir.glob("*.yaml"), *train_dir.glob("*.yml")]):
+            if p.is_file() and p not in cand_yamls:
+                cand_yamls.append(p)
+    if ckpt_dir.name == "hf_ckpt":
+        anc_cli = ckpt_dir.parent.parent.parent / "lingbotvla_cli.yaml"
+        if anc_cli.is_file() and anc_cli not in cand_yamls:
+            cand_yamls.append(anc_cli)
+
+    data_cfg: Optional[Dict[str, Any]] = None
+    robot_docs: List[Tuple[Path, Dict[str, Any]]] = []
+    for yp in cand_yamls:
+        doc = yaml.safe_load(yp.read_text(encoding="utf-8"))
+        if not isinstance(doc, dict):
+            continue
+        d_sub = doc.get("data")
+        if data_cfg is None and isinstance(d_sub, dict) and any(
+            k in d_sub for k in ("cameras", "joints", "norm_type")
+        ):
+            data_cfg = d_sub
+        if isinstance(doc.get("states"), list) and isinstance(doc.get("actions"), list):
+            robot_docs.append((yp, doc))
+
+    robot_cfg: Optional[Dict[str, Any]] = None
+    if robot_docs:
+        data_name = str(data_cfg.get("data_name", "")) if data_cfg is not None else ""
+        matched = [doc for yp, doc in robot_docs if data_name and yp.stem == data_name]
+        robot_cfg = matched[0] if matched else robot_docs[0][1]
+
+    norm_stats_path: Optional[Path] = None
+    for np_cand in (train_dir / "norm_stats.json", ckpt_dir / "norm_stats.json"):
+        if not np_cand.is_file():
+            continue
+        raw = json.loads(np_cand.read_text(encoding="utf-8"))
+        ns = raw.get("norm_stats", raw) if isinstance(raw, dict) else {}
+        if isinstance(ns, dict) and any(
+            str(k).startswith(("action.", "observation.state.")) for k in ns
+        ):
+            norm_stats_path = np_cand
+            break
+
+    cameras: Optional[Tuple[str, ...]] = None
+    image_size: Optional[int] = None
+    if data_cfg is not None:
+        cams_raw = data_cfg.get("cameras")
+        if isinstance(cams_raw, (list, tuple)) and cams_raw:
+            cameras = tuple(str(c) for c in cams_raw)
+        img_sz_raw = data_cfg.get("img_size", data_cfg.get("image_size"))
+        if img_sz_raw is not None:
+            image_size = int(img_sz_raw)
+
+    return LingBotPostTrainMetadata(
+        data_cfg=data_cfg,
+        robot_cfg=robot_cfg,
+        norm_stats_path=norm_stats_path,
+        cameras=cameras,
+        image_size=image_size,
+    )
+
+
 def resolve_lingbot_tokenizer_repo(d: Dict[str, Any], **overrides: Any) -> str:
     """Resolves the Qwen3-VL tokenizer repo ID or local path consistently across config, processor, and builder."""
-    raw = overrides.get("tokenizer_repo") or d.get("tokenizer_repo") or d.get("tokenizer_path")
-    if not raw:
-        return _QWEN3_VL_TOKENIZER_REPO
-    val = str(raw).strip()
-    if not val:
-        return _QWEN3_VL_TOKENIZER_REPO
-    cand = Path(val).expanduser()
-    if cand.exists():
-        return str(cand)
-    return val.rstrip("/") or val
+    explicit = overrides.get("tokenizer_repo") or d.get("tokenizer_repo")
+    if explicit and str(explicit).strip():
+        val = str(explicit).strip()
+        cand = Path(val).expanduser()
+        if cand.exists():
+            return str(cand)
+        return val.rstrip("/") or val
+    raw_path = d.get("tokenizer_path")
+    if raw_path and str(raw_path).strip():
+        cand = Path(str(raw_path).strip()).expanduser()
+        if cand.exists():
+            return str(cand)
+    return _QWEN3_VL_TOKENIZER_REPO
 
 
 def encode_lingbot_prompt_ids(

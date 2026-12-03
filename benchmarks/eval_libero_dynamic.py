@@ -1112,6 +1112,11 @@ class DuoRTPolicy(PolicyBase):
                 else self.helper.make_bg_fast_obs(self.num_streams, self.engine.fast_obs_shape, self.dev)
             )
         self._fg_stream.synchronize()
+        sb = self.engine.calibration_info["slow_bucket_total_ms"]
+        b_slow = max(sb)
+        total_slow_ms = math.ceil(self.num_streams / b_slow) * float(sb[b_slow])
+        lead_steps = min(max(1, self.slow_every_steps - 1), max(1, math.ceil((total_slow_ms + 10.0) / 50.0)))
+        self._slow_phase = (self.fast_every_steps - 1 - lead_steps) % self.slow_every_steps
         self._reset_hook: Optional[Callable[[], None]] = None
         self._step_idx = 0
         self.info = PolicyInfo(
@@ -1230,8 +1235,7 @@ class DuoRTPolicy(PolicyBase):
                 self.engine.push_fast_batch(fast_batch)
         else:
             now_ns = self.engine.now_ns()
-            slow_phase = (self.fast_every_steps - 2) % self.slow_every_steps
-            if self._step_idx % self.slow_every_steps == slow_phase:
+            if self._step_idx % self.slow_every_steps == self._slow_phase:
                 if self.helper.slow_state_input:
                     self.helper.update_slow_stage(self.engine, instr, proc.norm_state, stream_id=0)
                 self.engine.push_slow(cams, stream_id=0, t_obs_ns=now_ns)
