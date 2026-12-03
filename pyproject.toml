@@ -13,6 +13,7 @@ dependencies = [
     "torch>=2.5",
     "safetensors>=0.4",
     "tokenizers>=0.19",
+    "pyyaml>=6.0",
 ]
 
 [project.optional-dependencies]

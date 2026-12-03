@@ -10,7 +10,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from ...channel import SemanticStateView, SlowCaptureContext, TemporalChannel, mark_sliceable
-from ..base import DualSystemDeployment, FastHead, ModelRegistry, SlowBackbone, validate_fast_precision
+from ..base import DualSystemDeployment, FastHead, SlowBackbone, validate_fast_precision
 from ..hub import SafetensorLoader, load_hf_tokenizer
 from ..layers import (
     FP8Linear,
@@ -36,7 +36,6 @@ from .config import (
     _resolve_gr00t_embodiment_info,
     is_gr00t_n17_config,
 )
-from .processor import GR00TProcessor
 
 
 def _build_slow_rope_cos_sin(cfg: GR00TConfig, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -995,15 +994,6 @@ class GR00TFastHead(FastHead):
         return out[:, : self.chunk_size]
 
 
-@ModelRegistry.register(
-    "gr00t_n1_7",
-    "Gr00tN1d7",
-    "gr00t_n1d7",
-    "gr00t_n1_5",
-    "GR00T_N1_5",
-    "gr00t",
-    processor=GR00TProcessor,
-)
 def build_gr00t(
     config: Dict[str, Any],
     checkpoint_dir: Optional[Path],

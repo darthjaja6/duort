@@ -9,7 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from ...channel import SemanticStateView, SlowCaptureContext, TemporalChannel, mark_sliceable
-from ..base import DualSystemDeployment, FastHead, ModelRegistry, SlowBackbone, validate_fast_precision
+from ..base import DualSystemDeployment, FastHead, SlowBackbone, validate_fast_precision
 from ..hub import SafetensorLoader, load_hf_tokenizer
 from ..layers import (
     FP8Linear,
@@ -751,7 +751,6 @@ class SmolVLAFastHead(FastHead):
         return self.forward_with_noise(state, fast_obs, frozen_prefix=frozen_prefix)
 
 
-@ModelRegistry.register("smolvla", processor=SmolVLAProcessor)
 def build_smolvla(
     config: Dict[str, Any],
     checkpoint_dir: Optional[Path],

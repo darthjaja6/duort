@@ -14,11 +14,10 @@ if str(_REPO_ROOT) not in sys.path:
 from duort import (
     DirectActionHead,
     Engine,
-    Pi05Config,
-    Pi05SlowBackbone,
     TemporalChannel,
     mark_sliceable,
 )
+from duort.models.pi05 import Pi05Config, Pi05SlowBackbone
 
 
 def run_pretrained_demo(model_id: str) -> None:

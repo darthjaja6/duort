@@ -249,7 +249,17 @@ def resolve_checkpoint(model_id_or_path: Union[str, Path]) -> Tuple[Dict[str, An
         from huggingface_hub import snapshot_download
         from huggingface_hub.errors import LocalEntryNotFoundError
 
-        root_patterns = ["*.json", "*.safetensors", "*.txt", "*.model", "*/*.json"]
+        root_patterns = [
+            "*.json",
+            "*.safetensors",
+            "*.txt",
+            "*.model",
+            "*.yaml",
+            "*.yml",
+            "*/*.json",
+            "*/*.yaml",
+            "*/*.yml",
+        ]
         ignore = list(_HF_TRAINING_IGNORE_PATTERNS)
         snap_local: Optional[Path] = None
         try:
@@ -282,7 +292,7 @@ def resolve_checkpoint(model_id_or_path: Union[str, Path]) -> Tuple[Dict[str, An
             return json.loads((conv_dir / "config.json").read_text(encoding="utf-8")), conv_dir
         raise FileNotFoundError(f"Missing config.json in snapshot: {snap_dir}")
 
-    root_exts = (".json", ".safetensors", ".txt", ".model")
+    root_exts = (".json", ".safetensors", ".txt", ".model", ".yaml", ".yml")
     root_files, root_dirs = _list_hf_tree(repo_id, recursive=False)
     if "config.json" in root_files:
         for rel_file in root_files:
@@ -295,7 +305,7 @@ def resolve_checkpoint(model_id_or_path: Union[str, Path]) -> Tuple[Dict[str, An
                 continue
             sub_files, _ = _list_hf_tree(repo_id, prefix=sub_d, recursive=False)
             for rel_file in sub_files:
-                if rel_file.endswith(".json"):
+                if rel_file.endswith((".json", ".yaml", ".yml")):
                     download_hf_file(repo_id, rel_file)
         local_cached.mkdir(parents=True, exist_ok=True)
         if not _is_complete_safetensors_dir(local_cached):

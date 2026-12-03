@@ -20,7 +20,7 @@ Fast serving engine for System 1 + System 2 robot policies
 
 ---
 
-**DuoRT** is a fast serving engine for dual-system robot policies—running today's mainstream System 1 + System 2 models (`pi05`, `GR00T`, `SmolVLA`) out of the box with drastically lower latency and higher concurrency, and built for any future architecture where System 1 and System 2 are neurally coupled through latent states or KV caches.
+**DuoRT** is a fast serving engine for dual-system robot policies—running today's mainstream System 1 + System 2 models (`pi05`, `GR00T`, `LingBot-VLA2`, `SmolVLA`) out of the box with drastically lower latency and higher concurrency, and built for any future architecture where System 1 and System 2 are neurally coupled through latent states or KV caches.
 
 On [`LIBERO-Dynamic`](https://github.com/renshaojie233/LIBERO-Dynamic), serving [OpenPI](https://github.com/Physical-Intelligence/openpi)'s off-the-shelf [`pi05_libero`](https://huggingface.co/duort/pi05-libero-static) on `1x RTX 5090` with DuoRT outperforms `VLASH`, even though `VLASH` uses latency-aware fine-tuning:
 
@@ -105,7 +105,7 @@ print(actions.shape)                  # torch.Size([1, 6])
 
 ## Supported Models
 
-DuoRT already supports `pi05`, `GR00T`, and `SmolVLA` out of the box, and makes it easy to integrate any custom System 1 + System 2 model.
+DuoRT already supports `pi05`, `GR00T`, `LingBot-VLA2`, and `SmolVLA` out of the box, and makes it easy to integrate any custom System 1 + System 2 model.
 
 Below are the latency and concurrency gains across supported models on `1x RTX 4090` (`2 Hz` Slow, `20 Hz` Fast, `500 Hz` polling vs. PyTorch `SDPA`):
 
@@ -115,6 +115,8 @@ Below are the latency and concurrency gains across supported models on `1x RTX 4
 | `nvidia/GR00T-N1.7-3B`<br>Qwen3-VL-2B + AlternateVL-DiT | **12.8 ms** vs. 31.6 ms (2.5x) | **8** (**33.9 ms** vs. 75.8 ms) | 4.84 GB |
 | `nvidia/GR00T-N1.5-3B`<br>Eagle2-VLM + Cross-Attn DiT | **8.8 ms** vs. 24.8 ms (2.8x) | **20** (**31.5 ms** vs. 100.9 ms) | 3.89 GB |
 | `lerobot/smolvla_base`<br>SmolVLM2 + SmolLM2 Expert | **8.7 ms** vs. 98.6 ms (11.3x) | **12** (**28.7 ms** vs. 177.9 ms) | 0.98 GB |
+
+DuoRT also serves 6B Sparse-MoE [`robbyant/lingbot-vla-v2-6b`](https://huggingface.co/robbyant/lingbot-vla-v2-6b) (`Qwen3-VL-4B` + `32`-expert top-4 Action Expert) in `~10 GB` `FP8` VRAM on `1x RTX 4090`. On `LIBERO-Dynamic` ([`Fisher-Wang/lingbot-vla-v2-6b-libero-full-step6000`](https://huggingface.co/Fisher-Wang/lingbot-vla-v2-6b-libero-full-step6000)), DuoRT lifts success rate across `1` and `4` concurrent robots while cutting robot stall from `62–66%` to `<= 0.5%` and boosting fleet goodput by `3.2–3.3x`.
 
 To integrate a custom System 1 + System 2 model, subclass `SlowBackbone` and `FastHead` ([examples/custom_model.py](./examples/custom_model.py)), or compose custom multi-rate stages with `@engine.stage` ([examples/quickstart.py](./examples/quickstart.py)).
 
