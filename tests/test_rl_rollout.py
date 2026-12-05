@@ -919,6 +919,11 @@ def test_rollout_engine_batch_slow_and_pooled_hidden_no_tearing() -> None:
     )
     assert isinstance(dep_lb.slow_replicas[0][0].cfg, LingBotConfig)
     assert dep_lb.slow_replicas[0][0].cfg.use_depth_align is True
+    if (major, minor) >= (8, 9):
+        from duort.channel import _compile_fast_module_inplace
+
+        _compile_fast_module_inplace(dep_lb.fast_shards[0])
+        dep_lb.calibrate_fp8()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA for 4-model Engine + RolloutEngine test")
