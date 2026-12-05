@@ -784,7 +784,17 @@ class DualSystemDeployment:
                     sample_seq_len=cal_seq_len,
                 )
 
-        _run_eager_calibration()
+        saved_forwards: List[Tuple[nn.Module, Any]] = []
+        for head in self.fast_shards:
+            if getattr(head, "_duort_compiled", False):
+                for m in head.modules():
+                    if "forward" in m.__dict__:
+                        saved_forwards.append((m, m.__dict__.pop("forward")))
+        try:
+            _run_eager_calibration()
+        finally:
+            for m, fn in saved_forwards:
+                m.__dict__["forward"] = fn
 
 
 BuilderFn = Callable[..., DualSystemDeployment]
