@@ -2,22 +2,21 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from ...channel import SemanticStateView, SlowCaptureContext, TemporalChannel, mark_sliceable
-from ..base import DualSystemDeployment, FastHead, SlowBackbone, validate_fast_precision
-from ..hub import SafetensorLoader, load_hf_tokenizer
+from ..base import DualSystemDeployment, FlowFastHead, SlowBackbone, build_dual_system, validate_fast_precision
+from ..hub import WeightBinder, load_hf_tokenizer
 from ..layers import (
     FP8Linear,
     RMSNorm,
     SigLIPVisionTower,
     apply_rope_1d,
     calibrate_fp8_submodules,
-    capture_slow_calibration_sample,
     merge_attention_lse,
     sinusoidal_time_embedding,
     suffix_self_attention_with_lse,
@@ -62,32 +61,16 @@ class SmolVLMSlowLayer(nn.Module):
             self.expert_v_proj = None
         self.requires_grad_(False)
 
-    def load_weights(
-        self,
-        loader: SafetensorLoader,
-        vlm_prefix: str,
-        expert_prefix: Optional[str],
-        device: torch.device,
-    ) -> None:
-        with torch.no_grad():
-            self.input_layernorm.weight.copy_(
-                loader.tensor(f"{vlm_prefix}.input_layernorm.weight", device=device)
-            )
-            loader.load_linear(self.q_proj, f"{vlm_prefix}.self_attn.q_proj", device=device)
-            loader.load_linear(self.k_proj, f"{vlm_prefix}.self_attn.k_proj", device=device)
-            loader.load_linear(self.v_proj, f"{vlm_prefix}.self_attn.v_proj", device=device)
-            loader.load_linear(self.o_proj, f"{vlm_prefix}.self_attn.o_proj", device=device)
-            self.post_attention_layernorm.weight.copy_(
-                loader.tensor(f"{vlm_prefix}.post_attention_layernorm.weight", device=device)
-            )
-            loader.load_linear(self.gate_proj, f"{vlm_prefix}.mlp.gate_proj", device=device)
-            loader.load_linear(self.up_proj, f"{vlm_prefix}.mlp.up_proj", device=device)
-            loader.load_linear(self.down_proj, f"{vlm_prefix}.mlp.down_proj", device=device)
-
-            if self.expert_k_proj is not None and expert_prefix is not None:
-                assert self.expert_v_proj is not None
-                loader.load_linear(self.expert_k_proj, f"{expert_prefix}.self_attn.k_proj", device=device)
-                loader.load_linear(self.expert_v_proj, f"{expert_prefix}.self_attn.v_proj", device=device)
+    def bind_weights(self, binder: WeightBinder) -> None:
+        binder.sub("input_layernorm", self.input_layernorm)
+        binder.sub("self_attn.q_proj", self.q_proj)
+        binder.sub("self_attn.k_proj", self.k_proj)
+        binder.sub("self_attn.v_proj", self.v_proj)
+        binder.sub("self_attn.o_proj", self.o_proj)
+        binder.sub("post_attention_layernorm", self.post_attention_layernorm)
+        binder.sub("mlp.gate_proj", self.gate_proj)
+        binder.sub("mlp.up_proj", self.up_proj)
+        binder.sub("mlp.down_proj", self.down_proj)
 
     def forward(
         self,
@@ -220,46 +203,43 @@ class SmolVLASlowStage(SlowBackbone):
         self._tokenizer: Any = None
         self.requires_grad_(False)
 
-    def load_weights(
-        self,
-        loader: SafetensorLoader,
-        device: Union[str, torch.device],
-        *,
-        embed_weight_cpu: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        dev = torch.device(device)
-        self._checkpoint_dir = loader.ckpt_dir
+    @torch.no_grad()
+    def _update_image_boundary_embs(self) -> None:
+        if not self.is_first_stage or self._embed_weight_cpu is None:
+            return
+        dev = self.img_start_emb.device
+        # Upstream lerobot modeling_smolvla.py:618-664 scales img_emb and lang_emb by
+        # sqrt(vlm_width) while keeping SmolVLM2 image boundary tokens (49189, 49152) unscaled.
+        start_ids = torch.tensor([49189, 49152], dtype=torch.long)
+        end_ids = torch.tensor([49189], dtype=torch.long)
+        self.img_start_emb.copy_(F.embedding(start_ids, self._embed_weight_cpu).unsqueeze(0).to(dev))
+        self.img_end_emb.copy_(F.embedding(end_ids, self._embed_weight_cpu).unsqueeze(0).to(dev))
+
+    def bind_weights(self, binder: WeightBinder) -> None:
         v_root = "model.vlm_with_expert.vlm.model"
         e_root = "model.vlm_with_expert.lm_expert"
-
-        if embed_weight_cpu is None:
-            embed_weight_cpu = loader.tensor(
-                f"{v_root}.text_model.embed_tokens.weight", device="cpu", dtype=torch.bfloat16
-            )
-
         if self.is_first_stage:
             assert self.vision_tower is not None and self.connector_proj is not None and self.state_proj is not None
-            self.vision_tower.load_weights(loader, f"{v_root}.vision_model", dev)
-            loader.load_linear(self.connector_proj, f"{v_root}.connector.modality_projection.proj", device=dev)
-            loader.load_linear(self.state_proj, "model.state_proj", device=dev)
-            self._embed_weight_cpu = embed_weight_cpu
-            with torch.no_grad():
-                # Upstream lerobot modeling_smolvla.py:618-664 scales img_emb and lang_emb by
-                # sqrt(vlm_width) while keeping SmolVLM2 image boundary tokens (49189, 49152) unscaled.
-                start_ids = torch.tensor([49189, 49152], dtype=torch.long)
-                end_ids = torch.tensor([49189], dtype=torch.long)
-                self.img_start_emb.copy_(F.embedding(start_ids, embed_weight_cpu).unsqueeze(0).to(dev))
-                self.img_end_emb.copy_(F.embedding(end_ids, embed_weight_cpu).unsqueeze(0).to(dev))
+            emb_slot = binder.cpu_tensor(
+                f"{v_root}.text_model.embed_tokens.weight",
+                lambda w: setattr(self, "_embed_weight_cpu", w),
+                dtype=torch.bfloat16,
+                expected_dim1=self.cfg.vlm_width,
+            )
+            binder.post_load(self._update_image_boundary_embs, slots=(emb_slot,))
+            binder.sub(f"{v_root}.vision_model", self.vision_tower)
+            binder.sub(f"{v_root}.connector.modality_projection.proj", self.connector_proj)
+            binder.sub("model.state_proj", self.state_proj)
 
         for local_i, layer in enumerate(self.layers):
             g_idx = self.layer_start + local_i
-            exp_p = f"{e_root}.layers.{g_idx}" if (self.preproject_expert_kv and g_idx % 2 == 1) else None
-            layer.load_weights(loader, f"{v_root}.text_model.layers.{g_idx}", exp_p, dev)
+            binder.sub(f"{v_root}.text_model.layers.{g_idx}", layer)
+            if layer.expert_k_proj is not None and layer.expert_v_proj is not None:
+                binder.sub(f"{e_root}.layers.{g_idx}.self_attn.k_proj", layer.expert_k_proj)
+                binder.sub(f"{e_root}.layers.{g_idx}.self_attn.v_proj", layer.expert_v_proj)
 
         if self.is_last_stage and self.final_norm is not None:
-            with torch.no_grad():
-                self.final_norm.weight.copy_(loader.tensor(f"{v_root}.text_model.norm.weight", device=dev))
-        return embed_weight_cpu
+            binder.sub(f"{v_root}.text_model.norm", self.final_norm)
 
     def _get_tokenizer(self):
         if self._tokenizer is None:
@@ -493,26 +473,23 @@ class SmolVLAExpertLayer(nn.Module):
         self.down_proj = FP8Linear(cfg.expert_mlp_dim, cfg.expert_width, use_fp8=use_fp8, device=device)
         self.requires_grad_(False)
 
-    def load_weights(self, loader: SafetensorLoader, prefix: str, device: torch.device) -> None:
-        with torch.no_grad():
-            self.input_layernorm.weight.copy_(loader.tensor(f"{prefix}.input_layernorm.weight", device=device))
-            self.post_attention_layernorm.weight.copy_(
-                loader.tensor(f"{prefix}.post_attention_layernorm.weight", device=device)
-            )
-        wq = loader.tensor(f"{prefix}.self_attn.q_proj.weight", device=device)
+    def bind_weights(self, binder: WeightBinder) -> None:
+        binder.sub("input_layernorm", self.input_layernorm)
+        binder.sub("post_attention_layernorm", self.post_attention_layernorm)
         if self.is_joint_attn:
             assert self.qkv_proj is not None
-            wk = loader.tensor(f"{prefix}.self_attn.k_proj.weight", device=device)
-            wv = loader.tensor(f"{prefix}.self_attn.v_proj.weight", device=device)
-            self.qkv_proj.set_weight(torch.cat([wq, wk, wv], dim=0))
+            binder.fused_linear(
+                ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"),
+                self.qkv_proj,
+                (self.q_dim, self.kv_dim, self.kv_dim),
+            )
         else:
             assert self.q_proj is not None
-            self.q_proj.set_weight(wq)
-        self.o_proj.set_weight(loader.tensor(f"{prefix}.self_attn.o_proj.weight", device=device))
-        wg = loader.tensor(f"{prefix}.mlp.gate_proj.weight", device=device)
-        wu = loader.tensor(f"{prefix}.mlp.up_proj.weight", device=device)
-        self.gate_up_proj.set_weight(torch.cat([wg, wu], dim=0))
-        self.down_proj.set_weight(loader.tensor(f"{prefix}.mlp.down_proj.weight", device=device))
+            binder.sub("self_attn.q_proj", self.q_proj)
+        binder.sub("self_attn.o_proj", self.o_proj)
+        mlp_dim = self.down_proj.in_features
+        binder.fused_linear(("mlp.gate_proj", "mlp.up_proj"), self.gate_up_proj, (mlp_dim, mlp_dim))
+        binder.sub("mlp.down_proj", self.down_proj)
 
     def forward(
         self,
@@ -546,7 +523,7 @@ class SmolVLAExpertLayer(nn.Module):
         return x + self.down_proj(F.silu(gate) * up)
 
 
-class SmolVLAFastHead(FastHead):
+class SmolVLAFastHead(FlowFastHead):
     """System-1 SmolLM2 flow-matching action head for SmolVLA.
 
     Robot state is projected into the System-2 prefix via ``set_state()``;
@@ -570,6 +547,8 @@ class SmolVLAFastHead(FastHead):
         self.max_q_len = max(64, cfg.chunk_size)
         self.max_q_heads = cfg.num_heads
         self.rtc_conditioning_supported = bool(cfg.rtc_conditioning_supported)
+        self.num_flow_steps = cfg.num_inference_steps
+        self.flow_noise_at_one = True
 
         validate_fast_precision(cfg.fast_precision)
         use_fp8 = cfg.fast_precision == "fp8"
@@ -608,17 +587,15 @@ class SmolVLAFastHead(FastHead):
         self.register_buffer("step_sin_embs", sin_embs)
         self.requires_grad_(False)
 
-    def load_weights(self, loader: SafetensorLoader, device: Union[str, torch.device]) -> None:
-        dev = torch.device(device)
-        loader.load_linear(self.action_in_proj, "model.action_in_proj", device=dev)
-        loader.load_linear(self.action_time_mlp_in, "model.action_time_mlp_in", device=dev)
-        loader.load_linear(self.action_time_mlp_out, "model.action_time_mlp_out", device=dev)
-        loader.load_linear(self.action_out_proj, "model.action_out_proj", device=dev)
+    def bind_weights(self, binder: WeightBinder) -> None:
+        binder.sub("model.action_in_proj", self.action_in_proj)
+        binder.sub("model.action_time_mlp_in", self.action_time_mlp_in)
+        binder.sub("model.action_time_mlp_out", self.action_time_mlp_out)
+        binder.sub("model.action_out_proj", self.action_out_proj)
         e_root = "model.vlm_with_expert.lm_expert"
         for idx, layer in enumerate(self.layers):
-            layer.load_weights(loader, f"{e_root}.layers.{idx}", dev)
-        with torch.no_grad():
-            self.final_norm.weight.copy_(loader.tensor(f"{e_root}.norm.weight", device=dev))
+            binder.sub(f"{e_root}.layers.{idx}", layer)
+        binder.sub(f"{e_root}.norm", self.final_norm)
 
     def validate_channel(self, channel: TemporalChannel) -> None:
         if channel.mode != "kv":
@@ -705,50 +682,14 @@ class SmolVLAFastHead(FastHead):
         h = self.final_norm(h)
         return self.action_out_proj(h).float()
 
-    def forward_with_noise(
-        self,
-        state: SemanticStateView,
-        noise: torch.Tensor,
-        *,
-        frozen_prefix: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        x_t = noise.float().clone()
-        joint_pos_ids = state.seq_lens.to(torch.int64).unsqueeze(1) + self.suffix_offsets.unsqueeze(0)
-        num_steps = self.cfg.num_inference_steps
-        dt = -1.0 / float(num_steps)
-        P_len = frozen_prefix.size(1) if frozen_prefix is not None else 0
-        pref_f32 = frozen_prefix.float() if frozen_prefix is not None else None
-
-        for step in range(num_steps):
-            t_cur = 1.0 - step / float(num_steps)
-            v_t = self._step_velocity(x_t, step, joint_pos_ids, state)
-            x_t = x_t + dt * v_t
-            if pref_f32 is not None and P_len > 0:
-                t_next = max(0.0, t_cur + dt)
-                inpaint = (1.0 - t_next) * pref_f32 + t_next * noise[:, :P_len, : self.action_dim].float()
-                inpaint = state.splice_prefix(x_t[:, :P_len, : self.action_dim], inpaint)
-                x_t = torch.cat(
-                    [
-                        torch.cat([inpaint, x_t[:, :P_len, self.action_dim :]], dim=-1),
-                        x_t[:, P_len:, :],
-                    ],
-                    dim=1,
-                )
-
-        return x_t[:, :, : self.action_dim].to(torch.bfloat16)
-
-    def forward(
+    def prepare_flow_velocity(
         self,
         fast_obs: torch.Tensor,
         state: SemanticStateView,
-        frozen_prefix: torch.Tensor,
-    ) -> torch.Tensor:
-        if fast_obs.ndim != 3 or fast_obs.shape[1:] != (self.chunk_size, self.cfg.max_action_dim):
-            raise ValueError(
-                f"SmolVLAFastHead expects fast_obs initial noise of shape "
-                f"(B, {self.chunk_size}, {self.cfg.max_action_dim}), got {tuple(fast_obs.shape)}"
-            )
-        return self.forward_with_noise(state, fast_obs, frozen_prefix=frozen_prefix)
+    ) -> Callable[[torch.Tensor, int], torch.Tensor]:
+        del fast_obs
+        joint_pos_ids = state.seq_lens.to(torch.int64).unsqueeze(1) + self.suffix_offsets.unsqueeze(0)
+        return lambda x_t, step: self._step_velocity(x_t, step, joint_pos_ids, state)
 
 
 def build_smolvla(
@@ -759,6 +700,8 @@ def build_smolvla(
     fast_devices: Sequence[int],
     fast_precision: str = "bf16",
     prompt: Optional[Union[str, Sequence[int], torch.Tensor]] = None,
+    weights: Optional[Mapping[str, torch.Tensor]] = None,
+    strict_weights: bool = True,
     **model_kwargs: Any,
 ) -> DualSystemDeployment:
     validate_fast_precision(fast_precision)
@@ -782,106 +725,25 @@ def build_smolvla(
         model_kwargs["prompt_len"] = max(SmolVLAConfig.prompt_len, req_len)
 
     cfg = SmolVLAConfig.from_dict(config, fast_precision=fast_precision, **model_kwargs)
-    P = len(slow_devices[0])
-    L = cfg.num_layers
-    if P > L:
-        raise ValueError(f"Cannot split {L} SmolVLA layers across {P} pipeline stages")
-
-    eff_prompt = prompt if prompt is not None else "manipulate the object"
-    slow_replicas: List[List[nn.Module]] = []
-    fast_shards: List[FastHead] = []
-
-    if checkpoint_dir is not None:
-        with SafetensorLoader(checkpoint_dir) as loader:
-            embed_cpu: Optional[torch.Tensor] = None
-            for pipe_devs in slow_devices:
-                stages: List[nn.Module] = []
-                for p, dev_id in enumerate(pipe_devs):
-                    lo = (p * L) // P
-                    hi = ((p + 1) * L) // P
-                    stg = SmolVLASlowStage(
-                        cfg,
-                        preproject_expert_kv=True,
-                        layer_start=lo,
-                        layer_end=hi,
-                        is_first_stage=(p == 0),
-                        is_last_stage=(p == P - 1),
-                        device=f"cuda:{int(dev_id)}",
-                    )
-                    embed_cpu = stg.load_weights(loader, f"cuda:{int(dev_id)}", embed_weight_cpu=embed_cpu)
-                    if p == 0:
-                        stg.set_prompt(eff_prompt)
-                    stg.eval()
-                    stages.append(stg)
-                slow_replicas.append(stages)
-
-            ch_cal = slow_replicas[0][0].channel  # type: ignore[attr-defined]
-            cal_seq_len = slow_replicas[0][0].get_stream_prompt_meta(0)[0]  # type: ignore[attr-defined]
-            sample_kv = (
-                capture_slow_calibration_sample(
-                    slow_replicas[0], ch_cal, (cfg.num_cameras, 3, cfg.image_size, cfg.image_size)
-                )[0]
-                if fast_precision == "fp8"
-                else None
-            )
-            for dev_id in fast_devices:
-                f_dev = torch.device(f"cuda:{int(dev_id)}")
-                head = SmolVLAFastHead(cfg, device=f_dev)
-                head.load_weights(loader, f_dev)
-                head.eval()
-                head.calibrate_fp8(ch_cal, f_dev, sample_kv=sample_kv, sample_seq_len=cal_seq_len)
-                fast_shards.append(head)
-
-            loader.verify_all_consumed(ignore_keys=("model.vlm_with_expert.vlm.lm_head.weight",))
-    else:
-        for pipe_devs in slow_devices:
-            stages = []
-            for p, dev_id in enumerate(pipe_devs):
-                lo = (p * L) // P
-                hi = ((p + 1) * L) // P
-                stg = SmolVLASlowStage(
-                    cfg,
-                    preproject_expert_kv=True,
-                    layer_start=lo,
-                    layer_end=hi,
-                    is_first_stage=(p == 0),
-                    is_last_stage=(p == P - 1),
-                    device=f"cuda:{int(dev_id)}",
-                )
-                if p == 0 and prompt is not None:
-                    stg.set_prompt(prompt)
-                stg.eval()
-                stages.append(stg)
-            slow_replicas.append(stages)
-
-        ch_cal = slow_replicas[0][0].channel  # type: ignore[attr-defined]
-        cal_seq_len = slow_replicas[0][0].get_stream_prompt_meta(0)[0]  # type: ignore[attr-defined]
-        sample_kv = (
-            capture_slow_calibration_sample(
-                slow_replicas[0], ch_cal, (cfg.num_cameras, 3, cfg.image_size, cfg.image_size)
-            )[0]
-            if fast_precision == "fp8"
-            else None
-        )
-        for dev_id in fast_devices:
-            f_dev = torch.device(f"cuda:{int(dev_id)}")
-            head = SmolVLAFastHead(cfg, device=f_dev)
-            head.eval()
-            head.calibrate_fp8(ch_cal, f_dev, sample_kv=sample_kv, sample_seq_len=cal_seq_len)
-            fast_shards.append(head)
-
-    ch = slow_replicas[0][0].channel  # type: ignore[attr-defined]
-    return DualSystemDeployment(
-        channel=ch,
-        slow_replicas=slow_replicas,
-        fast_shards=fast_shards,
-        action_dim=cfg.action_dim,
-        chunk_size=cfg.chunk_size,
-        slow_obs_shape=(cfg.num_cameras, 3, cfg.image_size, cfg.image_size),
-        fast_obs_shape=(cfg.chunk_size, cfg.max_action_dim),
-        fast_obs_is_noise=bool(fast_shards[0].fast_obs_is_noise),
-        rtc_conditioning_supported=bool(fast_shards[0].rtc_conditioning_supported),
-        step_dt_ms=fast_shards[0].resolve_step_dt_ms(),
-        max_q_len=max(64, cfg.chunk_size),
-        max_q_heads=cfg.num_heads,
+    return build_dual_system(
+        num_slow_layers=cfg.num_layers,
+        make_slow_stage=lambda lo, hi, is_first, is_last, dev: SmolVLASlowStage(
+            cfg,
+            preproject_expert_kv=True,
+            layer_start=lo,
+            layer_end=hi,
+            is_first_stage=is_first,
+            is_last_stage=is_last,
+            device=dev,
+        ),
+        make_fast_head=lambda dev, _init_w: SmolVLAFastHead(cfg, device=dev),
+        checkpoint_dir=checkpoint_dir,
+        weights=weights,
+        strict_weights=strict_weights,
+        slow_devices=slow_devices,
+        fast_devices=fast_devices,
+        fast_precision=fast_precision,
+        prompt=prompt,
+        model_name="SmolVLA",
+        ignore_weight_keys=("model.vlm_with_expert.vlm.lm_head.weight",),
     )

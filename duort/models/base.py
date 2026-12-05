@@ -3,11 +3,28 @@ from __future__ import annotations
 from contextlib import nullcontext
 import copy
 from dataclasses import dataclass, field
+import functools
 import importlib
+import inspect
 from pathlib import Path
 import pkgutil
 import threading
-from typing import Any, Callable, ContextManager, Dict, List, Optional, Sequence, Set, Tuple, Type, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    ContextManager,
+    Dict,
+    Iterable,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+    Type,
+    Union,
+)
 import weakref
 
 import torch
@@ -15,9 +32,19 @@ import torch.nn as nn
 
 from ..channel import SemanticStateView, SlowCaptureContext, TemporalChannel
 
+if TYPE_CHECKING:
+    from .hub import DeploymentWeightMap, WeightBinder, WeightLoadResult
+
 VALID_FAST_PRECISIONS: Tuple[str, ...] = ("bf16", "fp8")
 PROMPT_SLOTS_PER_STREAM: int = 4
+class _SidSentinelType:
+    def __deepcopy__(self, _memo: Any) -> "_SidSentinelType":
+        return self
+
+
 _PROMPT_LOCK_GUARD = threading.Lock()
+_PROMPT_TLS = threading.local()
+_SID_SENTINEL = _SidSentinelType()
 _PROMPT_STREAMS: Dict[torch.device, Tuple[torch.cuda.Stream, threading.Lock]] = {}
 _STAGE_STREAM_LOCKS: "weakref.WeakKeyDictionary[nn.Module, Dict[int, threading.RLock]]" = weakref.WeakKeyDictionary()
 
@@ -54,6 +81,20 @@ def validate_fast_precision(fast_precision: str) -> str:
     return fast_precision
 
 
+def _snapshot_prompt_val(val: Any) -> Any:
+    if val is _SID_SENTINEL:
+        return val
+    if isinstance(val, torch.Tensor):
+        return val.detach().to(device="cpu", copy=True)
+    if isinstance(val, list):
+        return [_snapshot_prompt_val(x) for x in val]
+    if isinstance(val, tuple):
+        return tuple(_snapshot_prompt_val(x) for x in val)
+    if isinstance(val, dict):
+        return {k: _snapshot_prompt_val(v) for k, v in val.items()}
+    return copy.deepcopy(val)
+
+
 class SlowBackbone(nn.Module):
     """System-2 backbone base class.
 
@@ -64,9 +105,37 @@ class SlowBackbone(nn.Module):
     channel: TemporalChannel
     obs_shape: Tuple[int, ...]
 
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        orig_set_prompt = cls.__dict__.get("set_prompt")
+        if orig_set_prompt is None or getattr(orig_set_prompt, "_duort_prompt_tracked", False):
+            return
+        sig = inspect.signature(orig_set_prompt)
+        cls._set_prompt_accepts_stream_id = "stream_id" in sig.parameters or any(  # type: ignore[attr-defined]
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+
+        @functools.wraps(orig_set_prompt)
+        def _wrapped_set_prompt(self: "SlowBackbone", *args: Any, **kw: Any) -> Any:
+            depth = getattr(_PROMPT_TLS, "depth", 0)
+            _PROMPT_TLS.depth = depth + 1
+            try:
+                res = orig_set_prompt(self, *args, **kw)
+            finally:
+                _PROMPT_TLS.depth = depth
+            if depth == 0:
+                self._record_bound_prompt_call(sig, sig.bind(self, *args, **kw))
+            return res
+
+        _wrapped_set_prompt._duort_prompt_tracked = True  # type: ignore[attr-defined]
+        cls.set_prompt = _wrapped_set_prompt  # type: ignore[method-assign]
+
     def __init__(self) -> None:
         super().__init__()
         self._stream_prompt_meta: List[Tuple[int, int]] = []
+        self._stream_prompt_inputs: List[Optional[Tuple[Tuple[Any, ...], Dict[str, Any]]]] = []
+        self._pending_default_prompt: Optional[Union[str, Sequence[int], torch.Tensor]] = None
+        self._checkpoint_dir: Optional[Path] = None
 
     def _init_prompt_ring(
         self,
@@ -99,6 +168,7 @@ class SlowBackbone(nn.Module):
         else:
             self.slot_states = None
         self._stream_prompt_meta = [(int(default_seq_len), 0)]
+        self._stream_prompt_inputs = [None]
 
     @property
     def accepts_slow_state(self) -> bool:
@@ -120,8 +190,113 @@ class SlowBackbone(nn.Module):
         if self.slot_states is not None:
             base_st = self.slot_states[s0_row : s0_row + 1].repeat(extra * PROMPT_SLOTS_PER_STREAM, 1)
             self.register_buffer("slot_states", torch.cat([self.slot_states, base_st], dim=0).contiguous())
+        s0_inp = self._stream_prompt_inputs[0] if self._stream_prompt_inputs else None
         for s in range(cur_cap, num_streams):
             self._stream_prompt_meta.append((s0_seq_len, PROMPT_SLOTS_PER_STREAM * s))
+            self._stream_prompt_inputs.append(
+                (_snapshot_prompt_val(s0_inp[0]), _snapshot_prompt_val(s0_inp[1]))
+                if s0_inp is not None
+                else None
+            )
+
+    def _record_bound_prompt_call(self, sig: inspect.Signature, bound: inspect.BoundArguments) -> None:
+        cap = len(self._stream_prompt_meta)
+        if cap == 0:
+            return
+        skip_reset = {"busy_rows", "state"} if self.accepts_slow_state else {"busy_rows"}
+        params = list(sig.parameters.values())[1:]
+        var_kw_name = next((p.name for p in params if p.kind == inspect.Parameter.VAR_KEYWORD), None)
+        stream_id: Any = bound.arguments.get("stream_id", None)
+        if var_kw_name is not None and stream_id is None:
+            stream_id = bound.arguments.get(var_kw_name, {}).get("stream_id", None)
+
+        replay_bound = sig.bind(*bound.args, **bound.kwargs)
+        has_var_pos = any(
+            p.kind == inspect.Parameter.VAR_POSITIONAL and replay_bound.arguments.get(p.name)
+            for p in params
+        )
+        has_pos_only = any(p.kind == inspect.Parameter.POSITIONAL_ONLY for p in params)
+        if has_var_pos or has_pos_only:
+            replay_bound.apply_defaults()
+        for p in params:
+            if p.name in skip_reset and p.name in replay_bound.arguments and p.default is not inspect.Parameter.empty:
+                if has_var_pos or has_pos_only:
+                    replay_bound.arguments[p.name] = p.default
+                else:
+                    del replay_bound.arguments[p.name]
+        if var_kw_name is not None and var_kw_name in replay_bound.arguments:
+            replay_bound.arguments[var_kw_name] = {
+                k: v for k, v in replay_bound.arguments[var_kw_name].items() if k not in skip_reset
+            }
+        if "stream_id" in sig.parameters:
+            if sig.parameters["stream_id"].kind == inspect.Parameter.POSITIONAL_ONLY or has_var_pos:
+                replay_bound.apply_defaults()
+            replay_bound.arguments["stream_id"] = _SID_SENTINEL
+        elif var_kw_name is not None:
+            replay_bound.arguments.setdefault(var_kw_name, {})["stream_id"] = _SID_SENTINEL
+
+        snap_args = _snapshot_prompt_val(replay_bound.args[1:])
+        snap_kw = _snapshot_prompt_val(replay_bound.kwargs)
+        if stream_id is not None:
+            s = int(stream_id)
+            if 0 <= s < cap:
+                with _get_stage_stream_lock(self, s):
+                    self._stream_prompt_inputs[s] = (snap_args, snap_kw)
+            return
+
+        locks = [_get_stage_stream_lock(self, s) for s in range(cap)]
+        for lk in locks:
+            lk.acquire()
+        try:
+            self._pending_default_prompt = None
+            self._stream_prompt_inputs = [
+                (_snapshot_prompt_val(snap_args), _snapshot_prompt_val(snap_kw)) for _ in range(cap)
+            ]
+        finally:
+            for lk in reversed(locks):
+                lk.release()
+
+    @torch.no_grad()
+    def refresh_prompts(self) -> None:
+        """Re-applies recorded per-stream ``set_prompt`` inputs (and any pending default prompt) after weight updates."""
+        cap = len(self._stream_prompt_meta)
+        if cap == 0:
+            return
+        pend = self._pending_default_prompt
+        can_apply_pending = pend is not None and (
+            (isinstance(pend, torch.Tensor) and pend.is_floating_point())
+            or not hasattr(self, "_embed_weight_cpu")
+            or getattr(self, "_embed_weight_cpu", None) is not None
+        )
+        has_recorded = any(x is not None for x in self._stream_prompt_inputs[:cap])
+        if not has_recorded and not can_apply_pending:
+            return
+        if can_apply_pending:
+            self._pending_default_prompt = None
+            if not has_recorded:
+                self.set_prompt(pend)
+                return
+        if cap > 1 and not getattr(self, "_set_prompt_accepts_stream_id", True):
+            raise TypeError(f"{type(self).__name__}.set_prompt must accept 'stream_id' when num_streams > 1")
+        depth = getattr(_PROMPT_TLS, "depth", 0)
+        for s in range(cap):
+            with _get_stage_stream_lock(self, s):
+                entry = self._stream_prompt_inputs[s] if s < len(self._stream_prompt_inputs) else None
+                if entry is not None:
+                    _PROMPT_TLS.depth = depth + 1
+                    try:
+                        snap_args, snap_kw = entry
+                        call_args = tuple(s if x is _SID_SENTINEL else x for x in snap_args)
+                        call_kw = {k: (s if v is _SID_SENTINEL else v) for k, v in snap_kw.items()}
+                        self.set_prompt(*call_args, **call_kw)
+                    finally:
+                        _PROMPT_TLS.depth = depth
+                elif can_apply_pending:
+                    assert pend is not None
+                    if getattr(self, "_set_prompt_accepts_stream_id", False):
+                        self.set_prompt(pend, stream_id=s)
+                    else:
+                        self.set_prompt(pend)
 
     def get_stream_prompt_meta(self, stream_id: int = 0) -> Tuple[int, int]:
         cap = len(self._stream_prompt_meta)
@@ -268,6 +443,13 @@ class SlowBackbone(nn.Module):
         if self.slot_states is not None and src.slot_states is not None:
             self.slot_states.copy_(src.slot_states.to(device))
         self._stream_prompt_meta = list(src._stream_prompt_meta)
+        self._stream_prompt_inputs = [
+            (_snapshot_prompt_val(inp[0]), _snapshot_prompt_val(inp[1]))
+            if inp is not None
+            else None
+            for inp in src._stream_prompt_inputs
+        ]
+        self._pending_default_prompt = _snapshot_prompt_val(src._pending_default_prompt)
 
     def forward(self, obs: torch.Tensor, ctx: SlowCaptureContext) -> object:
         raise NotImplementedError
@@ -277,6 +459,10 @@ class SlowBackbone(nn.Module):
 
     def set_state(self, state: torch.Tensor) -> None:
         raise NotImplementedError(f"{type(self).__name__} does not support slow-prefix robot state updates")
+
+    def bind_weights(self, binder: "WeightBinder") -> None:
+        """Registers checkpoint key bindings onto ``binder``; defaults to module parameter paths."""
+        binder._bind_module_tree("", self)
 
     def split_pipeline(self, stage_devices: Sequence[int]) -> List[nn.Module]:
         if len(stage_devices) == 1:
@@ -317,6 +503,10 @@ class FastHead(nn.Module):
         """Optional hook invoked before CUDA Graph capture when fast_precision='fp8'."""
         return None
 
+    def bind_weights(self, binder: "WeightBinder") -> None:
+        """Registers checkpoint key bindings onto ``binder``; defaults to module parameter paths."""
+        binder._bind_module_tree("", self)
+
     def forward(
         self,
         fast_obs: torch.Tensor,
@@ -324,6 +514,93 @@ class FastHead(nn.Module):
         frozen_prefix: torch.Tensor,
     ) -> torch.Tensor:
         raise NotImplementedError
+
+
+class FlowFastHead(FastHead):
+    """System-1 flow-matching action head base class.
+
+    Subclasses configure ``num_flow_steps`` (plus ``flow_noise_at_one`` / ``flow_step_dtype`` when different from
+    defaults) and implement ``prepare_flow_velocity(fast_obs, state)`` returning ``step_fn(x_t, step_idx) -> v_t``
+    for ``x_t`` of dtype ``self.flow_step_dtype``. Deterministic Euler ODE integration and Real-Time Chunking (RTC)
+    prefix splicing are provided by ``forward()``.
+    """
+
+    num_flow_steps: int = 10
+    flow_noise_at_one: bool = True
+    flow_step_dtype: torch.dtype = torch.float32
+
+    def default_flow_noise(self, batch_size: int, device: torch.device) -> torch.Tensor:
+        base = getattr(self, "base_noise", None)
+        if isinstance(base, torch.Tensor):
+            src = base if base.device == device else base.to(device=device)
+            return src.expand(batch_size, -1, -1)
+        raise NotImplementedError(
+            f"{type(self).__name__} sets fast_obs_is_noise=False without registering a "
+            "'base_noise' buffer or overriding default_flow_noise()"
+        )
+
+    def prepare_flow_velocity(
+        self,
+        fast_obs: torch.Tensor,
+        state: SemanticStateView,
+    ) -> Callable[[torch.Tensor, int], torch.Tensor]:
+        raise NotImplementedError(f"{type(self).__name__} must implement prepare_flow_velocity()")
+
+    def integrate_flow(
+        self,
+        step_fn: Callable[[torch.Tensor, int], torch.Tensor],
+        noise: torch.Tensor,
+        state: Optional[SemanticStateView] = None,
+        *,
+        frozen_prefix: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        num_steps = int(self.num_flow_steps)
+        if num_steps < 1:
+            raise ValueError(f"num_flow_steps must be >= 1, got {num_steps}")
+        step_dt = self.flow_step_dtype
+        x_t = noise.to(step_dt).clone()
+        dt = (-1.0 if self.flow_noise_at_one else 1.0) / float(num_steps)
+        p_len = frozen_prefix.size(1) if frozen_prefix is not None else 0
+        pref_f32 = frozen_prefix.float() if (frozen_prefix is not None and p_len > 0) else None
+        act_d = int(self.action_dim)
+
+        for step in range(num_steps):
+            v_t = step_fn(x_t, step).to(step_dt)
+            x_t = x_t + dt * v_t
+            if pref_f32 is not None:
+                if self.flow_noise_at_one:
+                    t_next = max(0.0, 1.0 - float(step + 1) / float(num_steps))
+                    inpaint = ((1.0 - t_next) * pref_f32 + t_next * noise[:, :p_len, :act_d].float()).to(step_dt)
+                else:
+                    t_next = min(1.0, float(step + 1) / float(num_steps))
+                    inpaint = (t_next * pref_f32 + (1.0 - t_next) * noise[:, :p_len, :act_d].float()).to(step_dt)
+                if state is not None:
+                    inpaint = state.splice_prefix(x_t[:, :p_len, :act_d], inpaint)
+                head_chunk = (
+                    torch.cat([inpaint, x_t[:, :p_len, act_d:]], dim=-1)
+                    if x_t.size(-1) > act_d
+                    else inpaint
+                )
+                x_t = torch.cat([head_chunk, x_t[:, p_len:, :]], dim=1) if x_t.size(1) > p_len else head_chunk
+
+        return x_t[:, : self.chunk_size, :act_d].to(torch.bfloat16)
+
+    def forward(
+        self,
+        fast_obs: torch.Tensor,
+        state: SemanticStateView,
+        frozen_prefix: torch.Tensor,
+    ) -> torch.Tensor:
+        if fast_obs.ndim < 1:
+            raise ValueError(f"{type(self).__name__} expects batched fast_obs, got {tuple(fast_obs.shape)}")
+        exp_shape = (fast_obs.size(0), *self.obs_shape)
+        if fast_obs.shape != exp_shape:
+            raise ValueError(
+                f"{type(self).__name__} expects fast_obs of shape {exp_shape}, got {tuple(fast_obs.shape)}"
+            )
+        step_fn = self.prepare_flow_velocity(fast_obs, state)
+        noise = fast_obs if self.fast_obs_is_noise else self.default_flow_noise(fast_obs.size(0), fast_obs.device)
+        return self.integrate_flow(step_fn, noise, state, frozen_prefix=frozen_prefix)
 
 
 @dataclass
@@ -421,6 +698,93 @@ class DualSystemDeployment:
     step_dt_ms: float = 2.0
     max_q_len: int = 64
     max_q_heads: int = 32
+    ignore_weight_keys: Tuple[str, ...] = ()
+    ignore_weight_prefixes: Tuple[str, ...] = ()
+    _weight_map: Optional["DeploymentWeightMap"] = field(default=None, init=False, repr=False)
+
+    def weight_map(self) -> "DeploymentWeightMap":
+        if self._weight_map is None:
+            from .hub import DeploymentWeightMap, WeightBinder
+
+            wmap = DeploymentWeightMap(
+                ignore_keys=self.ignore_weight_keys,
+                ignore_prefixes=self.ignore_weight_prefixes,
+            )
+            for stages in self.slow_replicas:
+                for idx, stg in enumerate(stages):
+                    binder = WeightBinder(wmap, tag="slow")
+                    if hasattr(stg, "bind_weights"):
+                        stg.bind_weights(binder)  # type: ignore[operator]
+                    else:
+                        binder._bind_module_tree("", stg)
+                    if idx == 0 and isinstance(stg, SlowBackbone):
+                        watch = binder.prompt_watch_slots()
+                        if watch:
+                            wmap._add_post_load(watch, stg.refresh_prompts)
+            for head in self.fast_shards:
+                head.bind_weights(WeightBinder(wmap, tag="fast"))
+            self._weight_map = wmap
+        return self._weight_map
+
+    def load_weights(
+        self,
+        weights: Union[Mapping[str, torch.Tensor], Iterable[Tuple[str, torch.Tensor]]],
+        *,
+        key_map: Optional[Callable[[str], str]] = None,
+        strict: bool = True,
+        allow_partial: bool = False,
+        source_label: str = "in-memory state_dict",
+    ) -> "WeightLoadResult":
+        """Streams ``(key, tensor)`` pairs in-place into bound Slow stages and Fast shards."""
+        return self.weight_map().load(
+            weights,
+            key_map=key_map,
+            strict_unexpected=strict,
+            require_complete=not allow_partial,
+            source_label=source_label,
+        )
+
+    def calibrate_fp8(self) -> None:
+        """Recalibrates static FP8 activation scales in-place across Fast shards when FP8 modules are present."""
+        if not self.fast_shards or not self.slow_replicas or not self.slow_replicas[0]:
+            return
+        has_fp8 = any(
+            getattr(m, "use_fp8", False)
+            for head in self.fast_shards
+            for m in head.modules()
+        )
+        if not has_fp8:
+            return
+        import torch._dynamo
+
+        from .layers import capture_slow_calibration_sample
+
+        @torch._dynamo.disable
+        def _run_eager_calibration() -> None:
+            stg0_ref = self.slow_replicas[0][0]
+            cal_seq_len = (
+                stg0_ref.get_stream_prompt_meta(0)[0]
+                if isinstance(stg0_ref, SlowBackbone)
+                else self.channel.max_seq_len
+            )
+            sample_kv, sample_hidden = capture_slow_calibration_sample(
+                self.slow_replicas[0], self.channel, self.slow_obs_shape
+            )
+            for head in self.fast_shards:
+                t = next(head.parameters(), None)
+                if t is None:
+                    t = next(head.buffers(), None)
+                dev = t.device if t is not None else torch.device("cuda:0")
+                _calibrate_fast_shard_fp8(
+                    head,
+                    self.channel,
+                    dev,
+                    sample_kv=sample_kv,
+                    sample_hidden=sample_hidden,
+                    sample_seq_len=cal_seq_len,
+                )
+
+        _run_eager_calibration()
 
 
 BuilderFn = Callable[..., DualSystemDeployment]
@@ -473,6 +837,171 @@ class _ConverterEntry:
         return self.convert_fn(path, cache_root)
 
 
+def _calibrate_fast_shard_fp8(
+    head: FastHead,
+    channel: TemporalChannel,
+    device: torch.device,
+    *,
+    sample_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    sample_hidden: Optional[torch.Tensor] = None,
+    sample_seq_len: Optional[int] = None,
+) -> None:
+    params = inspect.signature(head.calibrate_fp8).parameters
+    kw: Dict[str, Any] = {}
+    if "sample_kv" in params:
+        kw["sample_kv"] = sample_kv
+    if "sample_hidden" in params:
+        kw["sample_hidden"] = sample_hidden
+    if "sample_seq_len" in params:
+        kw["sample_seq_len"] = sample_seq_len
+    with (torch.cuda.device(device) if device.type == "cuda" else nullcontext()):
+        head.calibrate_fp8(channel, device, **kw)  # type: ignore[call-arg]
+
+
+def _finalize_deployment(
+    dep: DualSystemDeployment,
+    *,
+    checkpoint_dir: Optional[Path] = None,
+    weights: Optional[Mapping[str, torch.Tensor]] = None,
+    strict_weights: bool = True,
+    fast_precision: str = "bf16",
+    prompt: Optional[Union[str, Sequence[int], torch.Tensor]] = None,
+) -> DualSystemDeployment:
+    from .hub import SafetensorLoader
+
+    weights_loaded = False
+    if weights is not None:
+        if weights or strict_weights:
+            dep.load_weights(
+                weights,
+                strict=strict_weights,
+                allow_partial=not strict_weights,
+            )
+            weights_loaded = True
+    elif checkpoint_dir is not None:
+        dep.load_weights(
+            SafetensorLoader(checkpoint_dir),
+            strict=True,
+            allow_partial=False,
+            source_label=str(checkpoint_dir),
+        )
+        weights_loaded = True
+
+    defer_missing_vocab = weights is not None and not strict_weights
+    for stages in dep.slow_replicas:
+        if not stages or not isinstance(stages[0], SlowBackbone):
+            continue
+        stg0 = stages[0]
+        init_prompt: Optional[Union[str, Sequence[int], torch.Tensor]] = prompt
+        if init_prompt is None and checkpoint_dir is not None and hasattr(stg0, "_embed_weight_cpu"):
+            init_prompt = "manipulate the object"
+        if init_prompt is None:
+            continue
+        can_embed = (
+            (isinstance(init_prompt, torch.Tensor) and init_prompt.is_floating_point())
+            or not hasattr(stg0, "_embed_weight_cpu")
+            or getattr(stg0, "_embed_weight_cpu", None) is not None
+        )
+        if can_embed or not defer_missing_vocab:
+            stg0.set_prompt(init_prompt)
+        else:
+            stg0._pending_default_prompt = init_prompt
+
+    if fast_precision == "fp8" and (weights_loaded or weights is None):
+        dep.calibrate_fp8()
+
+    return dep
+
+
+def build_dual_system(
+    *,
+    num_slow_layers: int,
+    make_slow_stage: Callable[[int, int, bool, bool, torch.device], SlowBackbone],
+    make_fast_head: Callable[[torch.device, bool], FastHead],
+    checkpoint_dir: Optional[Union[str, Path]] = None,
+    weights: Optional[Mapping[str, torch.Tensor]] = None,
+    strict_weights: bool = True,
+    slow_devices: Sequence[Sequence[int]] = ((0,),),
+    fast_devices: Sequence[int] = (0,),
+    fast_precision: str = "bf16",
+    prompt: Optional[Union[str, Sequence[int], torch.Tensor]] = None,
+    model_name: str = "model",
+    ignore_weight_keys: Sequence[str] = (),
+    ignore_weight_prefixes: Sequence[str] = (),
+) -> DualSystemDeployment:
+    """Instantiates Slow pipeline replicas and Fast shards, streams weights, sets prompt, and calibrates FP8."""
+    validate_fast_precision(fast_precision)
+    if not slow_devices or not slow_devices[0]:
+        raise ValueError("slow_devices must be a non-empty 2D sequence of GPU device IDs")
+    if not fast_devices:
+        raise ValueError("fast_devices must be a non-empty sequence of GPU device IDs")
+    P = len(slow_devices[0])
+    if any(len(pipe) != P for pipe in slow_devices):
+        raise ValueError(f"All slow replicas must have identical pipeline depth P={P}")
+    L = int(num_slow_layers)
+    if P > L:
+        raise ValueError(f"Cannot split {L} {model_name} layers across {P} pipeline stages")
+
+    ckpt_path = Path(checkpoint_dir) if checkpoint_dir is not None else None
+    has_full_weights = (ckpt_path is not None and weights is None) or (
+        weights is not None and strict_weights
+    )
+    init_random_fast = not has_full_weights
+
+    slow_replicas: List[List[nn.Module]] = []
+    for pipe_devs in slow_devices:
+        stages: List[nn.Module] = []
+        for p, dev_id in enumerate(pipe_devs):
+            lo = (p * L) // P
+            hi = ((p + 1) * L) // P
+            stg = make_slow_stage(
+                lo, hi, p == 0, p == P - 1, torch.device(f"cuda:{int(dev_id)}")
+            )
+            if ckpt_path is not None:
+                stg._checkpoint_dir = ckpt_path
+            stg.eval()
+            stages.append(stg)
+        slow_replicas.append(stages)
+
+    slow0 = slow_replicas[0][0]
+    assert isinstance(slow0, SlowBackbone)
+    ch = slow0.channel
+
+    fast_shards: List[FastHead] = []
+    for dev_id in fast_devices:
+        f_dev = torch.device(f"cuda:{int(dev_id)}")
+        head = make_fast_head(f_dev, init_random_fast)
+        head.validate_channel(ch)
+        head.eval()
+        fast_shards.append(head)
+
+    fast0 = fast_shards[0]
+    dep = DualSystemDeployment(
+        channel=ch,
+        slow_replicas=slow_replicas,
+        fast_shards=fast_shards,
+        action_dim=int(fast0.action_dim),
+        chunk_size=int(fast0.chunk_size),
+        slow_obs_shape=tuple(slow0.obs_shape),
+        fast_obs_shape=tuple(fast0.obs_shape),
+        fast_obs_is_noise=bool(fast0.fast_obs_is_noise),
+        rtc_conditioning_supported=bool(fast0.rtc_conditioning_supported),
+        step_dt_ms=fast0.resolve_step_dt_ms(),
+        max_q_len=max(int(fast0.chunk_size), int(fast0.max_q_len)),
+        max_q_heads=int(fast0.max_q_heads),
+        ignore_weight_keys=tuple(ignore_weight_keys),
+        ignore_weight_prefixes=tuple(ignore_weight_prefixes),
+    )
+    return _finalize_deployment(
+        dep,
+        checkpoint_dir=ckpt_path,
+        weights=weights,
+        strict_weights=strict_weights,
+        fast_precision=fast_precision,
+        prompt=prompt,
+    )
+
+
 def deploy_modules(
     slow: SlowBackbone,
     fast: FastHead,
@@ -514,7 +1043,8 @@ def deploy_modules(
                 if p.is_floating_point() and p.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
                     p.data = p.data.to(dtype=torch.bfloat16)
         shard.eval()
-        shard.calibrate_fp8(ch, f_dev)
+        with torch.cuda.device(f_dev):
+            shard.calibrate_fp8(ch, f_dev)
         fast_shards.append(shard)
 
     return DualSystemDeployment(
@@ -777,4 +1307,54 @@ class ModelRegistry:
             fast_precision=fast_precision,
             prompt=prompt,
             **model_kwargs,
+        )
+
+    @classmethod
+    def build_from_state_dict(
+        cls,
+        model_type: str,
+        config: Mapping[str, Any],
+        state_dict: Mapping[str, torch.Tensor],
+        *,
+        slow_devices: Sequence[Sequence[int]],
+        fast_devices: Sequence[int],
+        fast_precision: str = "bf16",
+        prompt: Optional[Union[str, Sequence[int], torch.Tensor]] = None,
+        strict: bool = True,
+        **model_kwargs: Any,
+    ) -> DualSystemDeployment:
+        validate_fast_precision(fast_precision)
+        cls._ensure_plugins_discovered()
+        builder = cls.resolve({"model_type": model_type}, None)
+        resolved_cfg = {**dict(config), "model_type": model_type}
+        if "type" in resolved_cfg:
+            resolved_cfg["type"] = model_type
+        params = inspect.signature(builder).parameters
+        if "weights" in params:
+            return builder(
+                dict(resolved_cfg),
+                None,
+                slow_devices=slow_devices,
+                fast_devices=fast_devices,
+                fast_precision=fast_precision,
+                prompt=prompt,
+                weights=state_dict,
+                strict_weights=strict,
+                **model_kwargs,
+            )
+        dep = builder(
+            dict(resolved_cfg),
+            None,
+            slow_devices=slow_devices,
+            fast_devices=fast_devices,
+            fast_precision=fast_precision,
+            prompt=None,
+            **model_kwargs,
+        )
+        return _finalize_deployment(
+            dep,
+            weights=state_dict,
+            strict_weights=strict,
+            fast_precision=fast_precision,
+            prompt=prompt,
         )

@@ -120,6 +120,12 @@ class TimeAwareScheduler {
       const torch::Tensor& obs,
       int32_t seq_len,
       int32_t prompt_row);
+  void submit_slow_obs_batch(
+      const std::vector<int32_t>& stream_ids,
+      int64_t t_obs_ns,
+      const torch::Tensor& obs_batch,
+      const std::vector<int32_t>& seq_lens,
+      const std::vector<int32_t>& prompt_rows);
   void submit_fast_obs(int32_t stream_id, int64_t t_obs_ns, const torch::Tensor& fast_obs);
   void submit_fast_obs_batch(
       const std::vector<int32_t>& stream_ids, int64_t t_obs_ns, const torch::Tensor& fast_obs_batch);
@@ -160,7 +166,11 @@ class TimeAwareScheduler {
   bool all_streams_fast_committed_since(int64_t min_t_obs_ns) const {
     for (int32_t s = 0; s < num_streams_; ++s) {
       std::lock_guard<std::mutex> lk(ingress_[s]->mu);
-      if (ingress_[s]->last_committed_fast_t_obs_ns < min_t_obs_ns) return false;
+      const auto& ing = *ingress_[s];
+      if (!ing.has_committed_fast || ing.fast_pending || ing.fast_inflight ||
+          ing.last_committed_fast_t_obs_ns < min_t_obs_ns) {
+        return false;
+      }
     }
     return true;
   }
@@ -179,8 +189,8 @@ class TimeAwareScheduler {
     }
     std::lock_guard<std::mutex> lk(ingress_[stream_id]->mu);
     const auto& ing = *ingress_[stream_id];
-    if (!ing.has_published_slow) return true;
     if (ing.slow_pending || ing.slow_inflight) return false;
+    if (!ing.has_published_slow) return true;
     const int64_t ref_ns = std::max(ing.last_pub_slow_t_obs_ns, ing.slow_t_obs_ns);
     return (now_ns - ref_ns) >= period_ns;
   }
@@ -190,8 +200,9 @@ class TimeAwareScheduler {
       throw std::out_of_range("stream_id out of range");
     }
     std::lock_guard<std::mutex> lk(ingress_[stream_id]->mu);
-    return ingress_[stream_id]->has_published_slow &&
-           ingress_[stream_id]->last_pub_slow_t_obs_ns >= min_t_obs_ns;
+    const auto& ing = *ingress_[stream_id];
+    return ing.has_published_slow && !ing.slow_pending && !ing.slow_inflight &&
+           ing.last_pub_slow_t_obs_ns >= min_t_obs_ns;
   }
 
   bool stream_fast_committed_since(int32_t stream_id, int64_t min_t_obs_ns) const {
@@ -199,7 +210,9 @@ class TimeAwareScheduler {
       throw std::out_of_range("stream_id out of range");
     }
     std::lock_guard<std::mutex> lk(ingress_[stream_id]->mu);
-    return ingress_[stream_id]->last_committed_fast_t_obs_ns >= min_t_obs_ns;
+    const auto& ing = *ingress_[stream_id];
+    return ing.has_committed_fast && !ing.fast_pending && !ing.fast_inflight &&
+           ing.last_committed_fast_t_obs_ns >= min_t_obs_ns;
   }
 
   torch::Tensor read_stream_chunk(int32_t stream_id, bool return_cpu = true) {
@@ -228,6 +241,7 @@ class TimeAwareScheduler {
   struct StreamIngress {
     std::mutex mu;
     bool slow_pending{false};
+    bool slow_batch_hint{false};
     bool slow_inflight{false};
     int64_t slow_t_obs_ns{0};
     int32_t slow_seq_len{0};
@@ -235,6 +249,8 @@ class TimeAwareScheduler {
     int32_t inflight_prompt_row{-1};
     int64_t expected_slow_t_obs_ns{0};
     bool fast_pending{false};
+    bool fast_inflight{false};
+    bool has_committed_fast{false};
     int64_t fast_t_obs_ns{0};
     int64_t fast_wait_since_ns{0};
     int64_t last_committed_fast_t_obs_ns{0};
@@ -400,6 +416,7 @@ class TimeAwareScheduler {
     std::vector<std::unique_ptr<StageEdgeQueue>> edges;  // P - 1 edges
 
     // Pre-allocated packet slot pool with per-(pkt_slot, stage_idx, fast_shard) CUDA events
+    std::mutex batch_submit_mu;
     std::mutex pkt_pool_mu;
     std::vector<int32_t> free_pkt_slots;
     // [pkt_pool_size][P][F] events created on fast_shards_[f]->device_id
@@ -424,6 +441,11 @@ class TimeAwareScheduler {
   };
 
   FastBatchPlan plan_fast_batch(FastShard& fs, std::vector<FastReq>& pending_fast, int64_t now_ns);
+  void ingest_slow_obs_locked(
+      int32_t stream_id,
+      const torch::Tensor& obs,
+      int32_t seq_len,
+      int32_t prompt_row);
   void ingest_fast_obs_locked(int32_t stream_id, const torch::Tensor& fast_obs);
   void execute_fast_batch(
       FastShard& fs,
@@ -439,7 +461,7 @@ class TimeAwareScheduler {
 
   int32_t pop_pkt_slot(SlowReplica& rep);
   void push_pkt_slot(SlowReplica& rep, int32_t slot);
-  void abort_packet_writes(SlowReplica& rep, PipelinePacket& pkt);
+  void abort_packet_writes(SlowReplica& rep, PipelinePacket& pkt, bool requeue = true);
 
   uint64_t mark_slow_published_locked(StreamIngress& st, int64_t slow_t_obs_ns, int64_t pub_now_ns) const {
     uint64_t dropped_stale_fast = 0;
