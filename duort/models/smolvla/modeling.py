@@ -298,7 +298,7 @@ class SmolVLASlowStage(SlowBackbone):
                 emb = emb[: self.cfg.prompt_len]
             else:
                 emb = F.pad(emb, (0, 0, 0, self.cfg.prompt_len - emb.size(0)), value=0.0)
-            valid_seq_len = self.cfg.num_cameras * (self.cfg.tokens_per_camera + 3) + valid_prompt_len + 1
+            valid_seq_len = self.cfg.num_cameras * self.cfg.camera_prefix_tokens + valid_prompt_len + 1
             self._write_prompt_slot(emb, valid_seq_len, stream_id, busy_rows, state=st_vec)
             return
 
@@ -325,7 +325,7 @@ class SmolVLASlowStage(SlowBackbone):
 
         idx_t = torch.tensor(ids, dtype=torch.long)
         emb_cpu = F.embedding(idx_t, self._embed_weight_cpu) * math.sqrt(self.cfg.vlm_width)
-        valid_seq_len = self.cfg.num_cameras * (self.cfg.tokens_per_camera + 3) + valid_prompt_len + 1
+        valid_seq_len = self.cfg.num_cameras * self.cfg.camera_prefix_tokens + valid_prompt_len + 1
         self._write_prompt_slot(emb_cpu, valid_seq_len, stream_id, busy_rows, state=st_vec)
 
     def _pixel_shuffle_and_project(self, vis: torch.Tensor) -> torch.Tensor:
@@ -353,10 +353,14 @@ class SmolVLASlowStage(SlowBackbone):
         lang = self.lang_embeds.index_select(0, prompt_slot_ids.to(torch.int64))
         vis = self._pixel_shuffle_and_project(self.vision_tower(obs))
         cam_chunks = []
-        s_tok = self.img_start_emb.expand(B, -1, -1)
-        e_tok = self.img_end_emb.expand(B, -1, -1)
-        for c in range(self.cfg.num_cameras):
-            cam_chunks.extend([s_tok, vis[:, c], e_tok])
+        if self.cfg.add_image_special_tokens:
+            s_tok = self.img_start_emb.expand(B, -1, -1)
+            e_tok = self.img_end_emb.expand(B, -1, -1)
+            for c in range(self.cfg.num_cameras):
+                cam_chunks.extend([s_tok, vis[:, c], e_tok])
+        else:
+            for c in range(self.cfg.num_cameras):
+                cam_chunks.append(vis[:, c])
         assert self.slot_states is not None
         st_vec = self.slot_states.index_select(0, prompt_slot_ids.to(torch.int64))
         st_tok = self.state_proj(st_vec).unsqueeze(1)
