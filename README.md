@@ -9,13 +9,14 @@ Fast serving engine for System 1 + System 2 robot policies
 </h3>
 
 <p align="center">
+  <a href="https://doi.org/10.5281/zenodo.24944506"><img src="https://zenodo.org/badge/DOI/10.5281/zenodo.24944506.svg" alt="Paper DOI"></a>
   <a href="https://pypi.org/project/duort/"><img src="https://img.shields.io/pypi/v/duort.svg" alt="PyPI"></a>
   <a href="https://huggingface.co/duort"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-duort-yellow.svg" alt="Hugging Face"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-green.svg" alt="License"></a>
 </p>
 
 <p align="center">
-| <a href="#getting-started"><b>Getting Started</b></a> | <a href="#supported-models"><b>Models</b></a> | <a href="./docs/architecture.md"><b>Architecture</b></a> | <a href="#benchmarks"><b>Benchmarks</b></a> | <a href="./examples"><b>Examples</b></a> |
+| <a href="https://doi.org/10.5281/zenodo.24944506"><b>Paper</b></a> | <a href="#getting-started"><b>Getting Started</b></a> | <a href="#supported-models"><b>Models</b></a> | <a href="./docs/architecture.md"><b>Architecture</b></a> | <a href="#benchmarks"><b>Benchmarks</b></a> | <a href="./examples"><b>Examples</b></a> |
 </p>
 
 ---
@@ -138,13 +139,16 @@ Apache-2.0 — see [LICENSE](./LICENSE).
 
 ## Citation
 
-If you use DuoRT in your research, please cite:
+If you use DuoRT in your research, please cite our paper:
 
 ```bibtex
-@software{duort2026,
-  title  = {{DuoRT}: Fast Serving Engine for {System} 1 + {System} 2 Robot Policies},
-  author = {{DuoRT Team}},
-  url    = {https://github.com/duort-project/duort},
-  year   = {2026}
+@misc{duan2026duort,
+  title     = {{DuoRT}: Real-Time Serving for Dual-System Robot Policies},
+  author    = {Duan, Wei},
+  year      = {2026},
+  month     = dec,
+  publisher = {Zenodo},
+  doi       = {10.5281/zenodo.24944506},
+  url       = {https://doi.org/10.5281/zenodo.24944506}
 }
 ```

@@ -38,6 +38,7 @@ duort = "duort.cli:main"
 
 [project.urls]
 Repository = "https://github.com/duort-project/duort"
+Paper = "https://doi.org/10.5281/zenodo.24944506"
 
 [tool.setuptools.packages.find]
 include = ["duort*"]
