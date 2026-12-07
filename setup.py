@@ -75,6 +75,12 @@ def _resolve_arch_flags(nvcc_bin: str, torch) -> List[str]:
     return [f"-arch=sm_{arch_num}"]
 
 
+def _resolve_cxx_std(torch) -> str:
+    m = re.match(r"^(\d+)\.(\d+)", str(torch.__version__))
+    ver = (int(m.group(1)), int(m.group(2))) if m else (2, 0)
+    return "-std=c++20" if ver >= (2, 10) else "-std=c++17"
+
+
 def _build_cuda_extension(out_so: pathlib.Path) -> None:
     import torch
     import torch.utils.cpp_extension as ce
@@ -87,6 +93,7 @@ def _build_cuda_extension(out_so: pathlib.Path) -> None:
     nvcc_bin = _resolve_nvcc(ce)
     arch_flags = _resolve_arch_flags(nvcc_bin, torch)
     cxx_bin = os.environ.get("CXX", "g++")
+    cxx_std = _resolve_cxx_std(torch)
 
     cxx11_abi = int(getattr(torch._C, "_GLIBCXX_USE_CXX11_ABI", 1))
     py_inc = sysconfig.get_paths()["include"]
@@ -115,7 +122,7 @@ def _build_cuda_extension(out_so: pathlib.Path) -> None:
         cmd = [
             nvcc_bin,
             "-O3",
-            "-std=c++17",
+            cxx_std,
             *arch_flags,
             "--expt-relaxed-constexpr",
             "-Xcompiler",
@@ -136,7 +143,7 @@ def _build_cuda_extension(out_so: pathlib.Path) -> None:
         cmd = [
             cxx_bin,
             "-O3",
-            "-std=c++17",
+            cxx_std,
             "-fPIC",
             "-pthread",
             *defs,
