@@ -41,6 +41,7 @@ class SmolVLAConfig:
     min_period: float = 0.004
     max_period: float = 4.0
     prompt_len: int = 32
+    add_image_special_tokens: bool = False
     fast_precision: str = "bf16"
     rtc_conditioning_supported: bool = False
     tokenizer_repo: str = _SMOLVLM_TOKENIZER_REPO
@@ -54,9 +55,12 @@ class SmolVLAConfig:
         return (grid // self.scale_factor) ** 2
 
     @property
+    def camera_prefix_tokens(self) -> int:
+        return self.tokens_per_camera + (3 if self.add_image_special_tokens else 0)
+
+    @property
     def prefix_seq_len(self) -> int:
-        # Per camera: 2 start tokens + 64 visual tokens + 1 end token = 67 tokens, plus prompt + 1 state token
-        return self.num_cameras * (self.tokens_per_camera + 3) + self.prompt_len + 1
+        return self.num_cameras * self.camera_prefix_tokens + self.prompt_len + 1
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any], **overrides: Any) -> "SmolVLAConfig":
@@ -88,6 +92,7 @@ class SmolVLAConfig:
             "state_dim": state_dim,
             "max_state_dim": max_st,
             "num_inference_steps": int(d.get("num_steps", 10)),
+            "add_image_special_tokens": bool(d.get("add_image_special_tokens", False)),
             "rtc_conditioning_supported": bool(d.get("rtc_conditioning_supported", False)),
         }
         kwargs.update(overrides)

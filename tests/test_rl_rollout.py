@@ -1043,3 +1043,71 @@ def test_all_four_flow_models_cuda_inference_rtc_and_rollout() -> None:
             assert pooled.shape[0] == 2 and torch.isfinite(pooled).all()
         finally:
             rl_eng.stop()
+
+
+def test_smolvla_image_special_tokens_and_pi05_lerobot_state_dim() -> None:
+    smol_no_special = SmolVLAConfig.from_dict({"add_image_special_tokens": False, "num_steps": 5})
+    assert smol_no_special.add_image_special_tokens is False
+    assert smol_no_special.camera_prefix_tokens == smol_no_special.tokens_per_camera
+
+    smol_with_special = SmolVLAConfig.from_dict({"add_image_special_tokens": True, "num_steps": 5})
+    assert smol_with_special.add_image_special_tokens is True
+    assert smol_with_special.camera_prefix_tokens == smol_with_special.tokens_per_camera + 3
+
+    slow_no = SmolVLASlowStage(
+        SmolVLAConfig(
+            num_layers=1,
+            vlm_width=128,
+            vlm_mlp_dim=256,
+            num_heads=2,
+            num_kv_heads=1,
+            head_dim=64,
+            vision_width=64,
+            vision_mlp_dim=128,
+            vision_layers=1,
+            vision_heads=2,
+            image_size=32,
+            patch_size=16,
+            scale_factor=2,
+            num_cameras=2,
+            prompt_len=8,
+            max_state_dim=6,
+            add_image_special_tokens=False,
+        ),
+        device="cpu",
+    )
+    slow_yes = SmolVLASlowStage(
+        SmolVLAConfig(
+            num_layers=1,
+            vlm_width=128,
+            vlm_mlp_dim=256,
+            num_heads=2,
+            num_kv_heads=1,
+            head_dim=64,
+            vision_width=64,
+            vision_mlp_dim=128,
+            vision_layers=1,
+            vision_heads=2,
+            image_size=32,
+            patch_size=16,
+            scale_factor=2,
+            num_cameras=2,
+            prompt_len=8,
+            max_state_dim=6,
+            add_image_special_tokens=True,
+        ),
+        device="cpu",
+    )
+    dummy_obs = torch.zeros((1, 2, 3, 32, 32), dtype=torch.bfloat16)
+    assert slow_no.encode_prefix(dummy_obs).shape == (1, 2 * 1 + 8 + 1, 128)
+    assert slow_yes.encode_prefix(dummy_obs).shape == (1, 2 * 4 + 8 + 1, 128)
+
+    pi_lr = Pi05Config.from_dict(
+        {
+            "max_state_dim": 32,
+            "input_features": {"observation.state": {"type": "STATE", "shape": [8]}},
+        }
+    )
+    assert pi_lr.max_state_dim == 8
+    pi_openpi = Pi05Config.from_dict({"max_state_dim": 32})
+    assert pi_openpi.max_state_dim == 32

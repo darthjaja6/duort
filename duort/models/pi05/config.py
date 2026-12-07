@@ -100,7 +100,12 @@ class Pi05Config:
         max_act = int(d.get("max_action_dim", 32))
         act_dim = int(act_feat["shape"][0]) if isinstance(act_feat, dict) and "shape" in act_feat else max_act
 
-        max_st = int(d.get("max_state_dim", 32))
+        state_feat = in_feats.get("observation.state", {})
+        max_st = (
+            int(state_feat["shape"][0])
+            if isinstance(state_feat, dict) and "shape" in state_feat and state_feat["shape"]
+            else int(d.get("max_state_dim", 32))
+        )
 
         kwargs: Dict[str, Any] = {
             "num_cameras": num_cams,

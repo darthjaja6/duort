@@ -31,7 +31,13 @@ class Pi05Processor(LeRobotPolicyProcessor):
             embodiment_tag=embodiment_tag,
         )
         self.ckpt_dir = ckpt_dir
-        self.max_state_dim = int(config.get("max_state_dim", 32))
+        in_feats = config.get("input_features", {})
+        state_feat = in_feats.get("observation.state", {}) if isinstance(in_feats, dict) else {}
+        self.max_state_dim = (
+            int(state_feat["shape"][0])
+            if isinstance(state_feat, dict) and "shape" in state_feat and state_feat["shape"]
+            else int(config.get("max_state_dim", 32))
+        )
         self.tokenizer_repo = str(config.get("tokenizer_repo", _PALIGEMMA_TOKENIZER_REPO))
         self._tokenizer: Any = None
 
