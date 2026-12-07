@@ -12,7 +12,7 @@ from . import bench, serve
 def main(argv: Optional[Sequence[str]] = None) -> None:
     parser = argparse.ArgumentParser(
         prog="duort",
-        description="DuoRT: Fast serving engine for System 1 + System 2 robot policies",
+        description="DuoRT: Fast serving engine for dual-system VLAs and WAMs",
     )
     parser.add_argument("--version", action="version", version=f"duort {version('duort')}")
     subparsers = parser.add_subparsers(dest="command", required=True)

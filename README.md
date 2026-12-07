@@ -5,7 +5,7 @@
 <h1 align="center">DuoRT</h1>
 
 <h3 align="center">
-Fast serving engine for System 1 + System 2 robot policies
+Fast serving engine for dual-system VLAs and WAMs
 </h3>
 
 <p align="center">
@@ -21,9 +21,9 @@ Fast serving engine for System 1 + System 2 robot policies
 
 ---
 
-**DuoRT** is a fast serving engine for dual-system robot policies—running today's mainstream System 1 + System 2 models (`pi05`, `GR00T`, `LingBot-VLA2`, `SmolVLA`) out of the box with drastically lower latency and higher concurrency, and built for any future architecture where System 1 and System 2 are neurally coupled through latent states or KV caches.
+**DuoRT** is a real-time serving engine for dual-system VLAs and WAMs—running `pi05`, `GR00T`, `LingBot-VLA2`, `SmolVLA`, and custom slow–fast policies out of the box with drastically lower latency and higher concurrency.
 
-On [`LIBERO-Dynamic`](https://github.com/renshaojie233/LIBERO-Dynamic), serving [OpenPI](https://github.com/Physical-Intelligence/openpi)'s off-the-shelf [`pi05_libero`](https://huggingface.co/duort/pi05-libero-static) on `1x RTX 5090` with DuoRT outperforms `VLASH`, even though `VLASH` uses latency-aware fine-tuning:
+On [`LIBERO-Dynamic`](https://github.com/renshaojie233/LIBERO-Dynamic), serving [OpenPI](https://github.com/Physical-Intelligence/openpi)'s off-the-shelf [`pi05_libero`](https://huggingface.co/duort/pi05-libero-static) on `1x RTX 5090` with DuoRT (20 Hz VLM) outperforms `VLASH`, even though `VLASH` uses latency-aware fine-tuning:
 
 | System | Retrained | Success Rate | Mean Latency |
 | :--- | :---: | :---: | :---: |
@@ -32,7 +32,7 @@ On [`LIBERO-Dynamic`](https://github.com/renshaojie233/LIBERO-Dynamic), serving 
 | `OpenPI JAX Async` | No | 57.8% | 60 ms |
 | **DuoRT** | No | **60.9%** | **39 ms** |
 
-On the SOTA [`pi05/mixed_ft3000`](https://huggingface.co/duort/pi05-libero-dynamic-sota) checkpoint, DuoRT matches native `OpenPI JAX` on 1 robot, while at 8 concurrent robots on the same GPU:
+On the SOTA [`pi05/mixed_ft3000`](https://huggingface.co/duort/pi05-libero-dynamic-sota) checkpoint, DuoRT matches native `OpenPI JAX` on 1 robot, and scales to 8 concurrent robots on the same GPU (10 Hz async VLM):
 
 | System | Success Rate | Mean Latency |
 | :--- | :---: | :---: |
@@ -106,11 +106,11 @@ print(actions.shape)                  # torch.Size([1, 6])
 
 ## Supported Models
 
-DuoRT already supports `pi05`, `GR00T`, `LingBot-VLA2`, and `SmolVLA` out of the box, and makes it easy to integrate any custom System 1 + System 2 model.
+DuoRT already supports `pi05`, `GR00T`, `LingBot-VLA2`, and `SmolVLA` out of the box, and makes it easy to integrate any custom dual-system VLA or WAM.
 
 Below are the latency and concurrency gains across supported models on `1x RTX 4090` (`2 Hz` Slow, `20 Hz` Fast, `500 Hz` polling vs. PyTorch `SDPA`):
 
-| Model (`System 2` + `System 1`) | 1-Robot Latency (`P50`) | Max Robots (`0` Underruns, `P99`) | Peak VRAM |
+| Model (`Slow` + `Fast`) | 1-Robot Latency (`P50`) | Max Robots (`0` Underruns, `P99`) | Peak VRAM |
 | :--- | :---: | :---: | :---: |
 | `lerobot/pi05_base`<br>PaliGemma-2B + Gemma Expert | **22.5 ms** vs. 147.0 ms (6.5x) | **2** (**44.3 ms** vs. 181.6 ms) | 5.55 GB |
 | `nvidia/GR00T-N1.7-3B`<br>Qwen3-VL-2B + AlternateVL-DiT | **12.8 ms** vs. 31.6 ms (2.5x) | **8** (**33.9 ms** vs. 75.8 ms) | 4.84 GB |
@@ -119,7 +119,7 @@ Below are the latency and concurrency gains across supported models on `1x RTX 4
 
 DuoRT also serves 6B Sparse-MoE [`robbyant/lingbot-vla-v2-6b`](https://huggingface.co/robbyant/lingbot-vla-v2-6b) (`Qwen3-VL-4B` + `32`-expert top-4 Action Expert) in `~10 GB` `FP8` VRAM on `1x RTX 4090`. On `LIBERO-Dynamic` ([`Fisher-Wang/lingbot-vla-v2-6b-libero-full-step6000`](https://huggingface.co/Fisher-Wang/lingbot-vla-v2-6b-libero-full-step6000)), DuoRT lifts success rate across `1` and `4` concurrent robots while cutting robot stall from `62–66%` to `<= 0.5%` and boosting fleet goodput by `3.2–3.3x`.
 
-To integrate a custom System 1 + System 2 model, subclass `SlowBackbone` and `FastHead` ([examples/custom_model.py](./examples/custom_model.py)), or compose custom multi-rate stages with `@engine.stage` ([examples/quickstart.py](./examples/quickstart.py)).
+To integrate a custom dual-system VLA or WAM, subclass `SlowBackbone` and `FastHead` ([examples/custom_model.py](./examples/custom_model.py)), or compose custom multi-rate stages with `@engine.stage` ([examples/quickstart.py](./examples/quickstart.py)).
 
 ## Benchmarks
 
