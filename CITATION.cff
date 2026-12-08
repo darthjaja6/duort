@@ -1,14 +1,14 @@
 cff-version: 1.2.0
 message: "If you use DuoRT in your research, please cite our paper using the metadata below."
 type: software
-title: "DuoRT: Fast Serving Engine for System 1 + System 2 Robot Policies"
+title: "DuoRT: Fast Serving Engine for Dual-System VLAs and WAMs"
 authors:
   - family-names: "Duan"
     given-names: "Wei"
     affiliation: "Cornell University"
     orcid: "https://orcid.org/0009-0000-2055-9969"
-version: 0.1.0
-date-released: "2026-11-29"
+version: 0.2.0
+date-released: "2026-12-08"
 license: Apache-2.0
 repository-code: "https://github.com/duort-project/duort"
 url: "https://github.com/duort-project/duort"

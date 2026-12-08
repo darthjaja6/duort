@@ -21,7 +21,7 @@ Fast serving engine for dual-system VLAs and WAMs
 
 ---
 
-**DuoRT** is a real-time serving engine for dual-system VLAs and WAMs—running `pi05`, `GR00T`, `LingBot-VLA2`, `SmolVLA`, and custom slow–fast policies out of the box with drastically lower latency and higher concurrency.
+**DuoRT** is a real-time serving engine for dual-system VLAs and WAMs—running `pi05`, `GR00T`, `LingBot-VLA2`, `SmolVLA`, `Spirit-v1.8`, `MolmoAct2`, `Lambda0`, `Reki`, `X-VLA`, and custom slow–fast policies out of the box with drastically lower latency and higher concurrency.
 
 On [`LIBERO-Dynamic`](https://github.com/renshaojie233/LIBERO-Dynamic), serving [OpenPI](https://github.com/Physical-Intelligence/openpi)'s off-the-shelf [`pi05_libero`](https://huggingface.co/duort/pi05-libero-static) on `1x RTX 5090` with DuoRT (20 Hz VLM) outperforms `VLASH`, even though `VLASH` uses latency-aware fine-tuning:
 
@@ -106,7 +106,7 @@ print(actions.shape)                  # torch.Size([1, 6])
 
 ## Supported Models
 
-DuoRT already supports `pi05`, `GR00T`, `LingBot-VLA2`, and `SmolVLA` out of the box, and makes it easy to integrate any custom dual-system VLA or WAM.
+DuoRT already supports `pi05`, `GR00T`, `LingBot-VLA2`, `SmolVLA`, `Spirit-v1.8`, `MolmoAct2`, `Lambda0`, `Reki`, and `X-VLA` out of the box, and makes it easy to integrate any custom dual-system VLA or WAM.
 
 Below are the latency and concurrency gains across supported models on `1x RTX 4090` (`2 Hz` Slow, `20 Hz` Fast, `500 Hz` polling vs. PyTorch `SDPA`):
 
