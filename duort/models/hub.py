@@ -506,11 +506,22 @@ class WeightBinder:
         *,
         aliases: Sequence[str] = (),
         transform: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
+        alias_transforms: Optional[Mapping[str, Optional[Callable[[torch.Tensor], torch.Tensor]]]] = None,
     ) -> int:
         full_key = self._qualify(key)
         full_aliases = tuple(self._qualify(a) for a in aliases)
+        full_alias_tf = (
+            {self._qualify(a): tf for a, tf in alias_transforms.items()}
+            if alias_transforms is not None
+            else None
+        )
         sid = self._map._add_param(
-            self._tag, full_key, target, aliases=full_aliases, transform=transform
+            self._tag,
+            full_key,
+            target,
+            aliases=full_aliases,
+            transform=transform,
+            alias_transforms=full_alias_tf,
         )
         self._all_slots.append(sid)
         return sid
@@ -678,13 +689,18 @@ class DeploymentWeightMap:
         *,
         aliases: Tuple[str, ...],
         transform: Optional[Callable[[torch.Tensor], torch.Tensor]],
+        alias_transforms: Optional[Mapping[str, Optional[Callable[[torch.Tensor], torch.Tensor]]]] = None,
     ) -> int:
         sid = self._alloc_slot(primary_key)
         b = _ParamBinding(sid, tag, primary_key, target, transform=transform)
         self._routes.setdefault(primary_key, []).append(_KeyRoute(primary_key, False, "param", b))
         for a in aliases:
             if a != primary_key:
-                self._routes.setdefault(a, []).append(_KeyRoute(a, True, "param", b))
+                if alias_transforms is not None and a in alias_transforms:
+                    ab = _ParamBinding(sid, tag, primary_key, target, transform=alias_transforms[a])
+                else:
+                    ab = b
+                self._routes.setdefault(a, []).append(_KeyRoute(a, True, "param", ab))
         return sid
 
     def _add_cpu_slot(

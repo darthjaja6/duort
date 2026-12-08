@@ -450,13 +450,16 @@ class IdentityPolicyProcessor(PolicyProcessor):
         )
 
 
-def _inspect_lerobot_processor_json(json_path: Path, feature_type: str) -> Tuple[Optional[str], str]:
+def _inspect_lerobot_processor_json(json_path: Path, feature_type: str) -> Tuple[Optional[str], str, bool]:
     if not json_path.is_file():
-        return None, ""
+        return None, "", False
     data = json.loads(json_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        return None, "", False
     fallback_state_file: Optional[str] = None
     matched_state_file: Optional[str] = None
     norm_mode = ""
+    matched_norm_step = False
     for step in data.get("steps", []):
         if not isinstance(step, dict):
             continue
@@ -469,9 +472,11 @@ def _inspect_lerobot_processor_json(json_path: Path, feature_type: str) -> Tuple
             nm = step_cfg.get("norm_map")
             if isinstance(nm, dict) and nm.get(feature_type) and not norm_mode:
                 norm_mode = str(nm[feature_type])
+                matched_norm_step = True
                 if sf:
                     matched_state_file = sf
-    return matched_state_file or fallback_state_file, norm_mode
+    resolved_sf = matched_state_file or fallback_state_file
+    return resolved_sf, norm_mode, bool(matched_norm_step and resolved_sf is None)
 
 
 def _extract_lerobot_safetensor_stats(
@@ -596,8 +601,12 @@ class LeRobotPolicyProcessor(PolicyProcessor):
         norm_map = config.get("normalization_mapping") or {}
         cfg_state_norm = str(norm_map.get("STATE", "")) if isinstance(norm_map, dict) else ""
         cfg_action_norm = str(norm_map.get("ACTION", "")) if isinstance(norm_map, dict) else ""
-        exp_pre, json_state_norm = _inspect_lerobot_processor_json(ckpt_dir / "policy_preprocessor.json", "STATE")
-        exp_post, json_action_norm = _inspect_lerobot_processor_json(ckpt_dir / "policy_postprocessor.json", "ACTION")
+        exp_pre, json_state_norm, stateless_pre = _inspect_lerobot_processor_json(
+            ckpt_dir / "policy_preprocessor.json", "STATE"
+        )
+        exp_post, json_action_norm, stateless_post = _inspect_lerobot_processor_json(
+            ckpt_dir / "policy_postprocessor.json", "ACTION"
+        )
         state_norm = cfg_state_norm or json_state_norm
         action_norm = cfg_action_norm or json_action_norm
 
@@ -667,7 +676,7 @@ class LeRobotPolicyProcessor(PolicyProcessor):
                     )
                     if st_tag is not None:
                         resolved_tag = st_tag
-                elif exp_pre or state_norm in ("QUANTILES", "MEAN_STD", "MIN_MAX"):
+                elif not stateless_pre and (exp_pre or state_norm in ("QUANTILES", "MEAN_STD", "MIN_MAX")):
                     raise FileNotFoundError(
                         f"Checkpoint {ckpt_dir} declares state normalization "
                         f"({exp_pre or state_norm}), but preprocessor stats file is missing"
@@ -684,7 +693,7 @@ class LeRobotPolicyProcessor(PolicyProcessor):
                     )
                     if ac_tag is not None:
                         resolved_tag = ac_tag
-                elif exp_post or action_norm in ("QUANTILES", "MEAN_STD", "MIN_MAX"):
+                elif not stateless_post and (exp_post or action_norm in ("QUANTILES", "MEAN_STD", "MIN_MAX")):
                     raise FileNotFoundError(
                         f"Checkpoint {ckpt_dir} declares action normalization "
                         f"({exp_post or action_norm}), but postprocessor stats file is missing"
