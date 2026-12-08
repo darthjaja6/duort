@@ -21,6 +21,7 @@ from .models.hub import resolve_checkpoint
 from .models.processing import IdentityPolicyProcessor
 
 DEFAULT_SERVER_PROMPT = "manipulate the object"
+VALID_SERVE_MODES: Tuple[str, ...] = ("async", "sync")
 
 
 def _require_serve_deps():
@@ -80,13 +81,17 @@ class DuoRTPolicyServer:
         model_id: str,
         processor: Optional[PolicyProcessor] = None,
         action_horizon: Optional[int] = None,
+        mode: str = "async",
         default_prompt: str = DEFAULT_SERVER_PROMPT,
         idle_evict_s: float = 0.5,
         host: str = "0.0.0.0",
         port: int = 8000,
     ) -> None:
+        if mode not in VALID_SERVE_MODES:
+            raise ValueError(f"mode must be one of {VALID_SERVE_MODES}, got {mode!r}")
         self.engine = engine
         self.model_id = model_id
+        self.mode = mode
         self.processor: PolicyProcessor = processor if processor is not None else IdentityPolicyProcessor()
         self.action_horizon = action_horizon
         raw_horizon = (
@@ -244,9 +249,11 @@ class DuoRTPolicyServer:
         with self._stream_locks[sid]:
             prompt_changed = proc.prompt is not None and proc.prompt != self._last_prompt[sid]
             eff_prompt = proc.prompt if proc.prompt is not None else self._last_prompt[sid]
-            eff_wait_slow = reset_req or self._needs_slow_sync[sid] or prompt_changed
+            eff_wait_slow = self.mode == "sync" or reset_req or self._needs_slow_sync[sid] or prompt_changed
             if eff_wait_slow and proc.slow_obs is None:
-                raise ValueError("Camera observation is required on stream initialization, reset, or prompt change")
+                raise ValueError(
+                    "Camera observation is required in sync mode or on stream initialization, reset, or prompt change"
+                )
 
             will_push_slow = eff_wait_slow or (proc.slow_obs is not None and self.engine.should_refresh_slow(sid))
             slow_takes_state = self._slow_accepts_state(sid)
@@ -298,6 +305,7 @@ class DuoRTPolicyServer:
                 metadata = {
                     "engine": "duort",
                     "model": self.model_id,
+                    "mode": self.mode,
                     "num_streams": self.engine.num_streams,
                     "action_horizon": self.effective_action_horizon,
                     "action_dim": out_dim,
@@ -349,7 +357,7 @@ class DuoRTPolicyServer:
             print(
                 f"[duort serve] Listening on ws://{self.host}:{self.port} "
                 f"(healthcheck: http://{self.host}:{self.port}/healthz | "
-                f"model={self.model_id} | streams={self.engine.num_streams})",
+                f"model={self.model_id} | mode={self.mode} | streams={self.engine.num_streams})",
                 flush=True,
             )
             await asyncio.Future()
@@ -370,6 +378,12 @@ def add_serve_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--host", type=str, default="0.0.0.0", help="Bind address (default: 0.0.0.0)")
     parser.add_argument("--port", type=int, default=8000, help="WebSocket / HTTP healthcheck port (default: 8000)")
+    parser.add_argument(
+        "--mode",
+        choices=VALID_SERVE_MODES,
+        default="async",
+        help="Serving mode: 'async' for real-time dual-rate control, 'sync' for turn-based simulation (default: async)",
+    )
     parser.add_argument("--streams", type=int, default=8, help="Max concurrent robot streams (default: 8)")
     parser.add_argument("--slow-hz", type=float, default=5.0, help="Max background Slow VLM refresh rate per stream")
     parser.add_argument("--fast-hz", type=float, default=20.0, help="Target Fast chunk rate per stream")
@@ -466,6 +480,7 @@ def run_from_args(args: argparse.Namespace) -> None:
             model_id=args.model,
             processor=processor,
             action_horizon=eff_action_horizon,
+            mode=args.mode,
             default_prompt=DEFAULT_SERVER_PROMPT,
             host=args.host,
             port=args.port,
