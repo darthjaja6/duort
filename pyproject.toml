@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "duort"
 version = "0.1.0"
-description = "Fast serving engine for System 1 + System 2 robot policies"
+description = "Fast serving engine for dual-system VLAs and WAMs"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10"

@@ -1,4 +1,4 @@
-"""DuoRT: Fast serving engine for System 1 + System 2 robot policies."""
+"""DuoRT: Fast serving engine for dual-system VLAs and WAMs."""
 
 from .channel import (
     Engine,
