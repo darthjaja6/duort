@@ -40,7 +40,7 @@ def _cache_root() -> Path:
 
 
 def _hf_headers() -> Dict[str, str]:
-    headers = {"User-Agent": "duort/0.1"}
+    headers = {"User-Agent": "duort/0.2"}
     token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
     if token:
         headers["Authorization"] = f"Bearer {token}"
