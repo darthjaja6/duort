@@ -584,7 +584,7 @@ class Qwen3VLVisionTower(nn.Module):
         intermediate_size: int = 4096,
         num_layers: int = 24,
         num_heads: int = 16,
-        image_size: int = 256,
+        image_size: Union[int, Tuple[int, int]] = 256,
         patch_size: int = 16,
         spatial_merge_size: int = 2,
         temporal_patch_size: int = 2,
@@ -596,8 +596,16 @@ class Qwen3VLVisionTower(nn.Module):
     ) -> None:
         super().__init__()
         factor = patch_size * spatial_merge_size
-        if image_size % factor != 0:
-            raise ValueError(f"image_size ({image_size}) must be divisible by patch_size * spatial_merge_size ({factor})")
+        if isinstance(image_size, int):
+            img_h, img_w = image_size, image_size
+        else:
+            if len(image_size) != 2:
+                raise ValueError(f"Expected image_size int or (H, W), got {image_size!r}")
+            img_h, img_w = int(image_size[0]), int(image_size[1])
+        if img_h <= 0 or img_w <= 0 or img_h % factor != 0 or img_w % factor != 0:
+            raise ValueError(
+                f"image_size ({image_size}) must be positive and divisible by patch_size * spatial_merge_size ({factor})"
+            )
         side = int(math.isqrt(num_position_embeddings))
         if side * side != num_position_embeddings:
             raise ValueError(f"num_position_embeddings ({num_position_embeddings}) must be a perfect square")
@@ -608,8 +616,8 @@ class Qwen3VLVisionTower(nn.Module):
         self.patch_size = patch_size
         self.spatial_merge_size = spatial_merge_size
         self.temporal_patch_size = temporal_patch_size
-        self.grid_h = image_size // patch_size
-        self.grid_w = image_size // patch_size
+        self.grid_h = img_h // patch_size
+        self.grid_w = img_w // patch_size
         self.num_patches = self.grid_h * self.grid_w
         self.num_merged_patches = self.num_patches // (spatial_merge_size ** 2)
         self.deepstack_visual_indexes = tuple(int(i) for i in deepstack_visual_indexes)
@@ -707,7 +715,11 @@ class Qwen3VLVisionTower(nn.Module):
             binder.sub(f"deepstack_merger_list.{idx}", dsm)
 
     def forward(self, images: torch.Tensor) -> Tuple[torch.Tensor, List[torch.Tensor]]:
-        """Encodes [B, num_cams, 3, H, W] in [0, 1] -> ([B, num_cams, merged_patches, out_dim], deepstack_list)."""
+        """Encodes [B, num_cams, 3, H, W] in [0, 1] or uint8 [0, 255] -> ([B, num_cams, merged_patches, out_dim], deepstack_list)."""
+        if images.dtype == torch.uint8:
+            images = images.to(dtype=torch.bfloat16) * (1.0 / 255.0)
+        else:
+            images = images.to(dtype=torch.bfloat16)
         images = images * 2.0 - 1.0
         B, Cams, C, H, W = images.shape
         p = self.patch_size
@@ -931,3 +943,432 @@ class DirectActionHead(FastHead):
         if P_len > 0:
             return torch.cat([state.splice_prefix(pred[:, :P_len], frozen_prefix), pred[:, P_len:]], dim=1)
         return pred
+
+
+def apply_partial_rope_cos_sin(
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> torch.Tensor:
+    """Applies half-split RoPE to the leading ``rotary_dim`` channels of ``[B, S, H, D]``."""
+    rot_dim = cos.size(-1)
+    d_half = rot_dim // 2
+    if cos.ndim == 2:
+        c = cos.float().view(1, cos.size(0), 1, rot_dim)
+        s = sin.float().view(1, sin.size(0), 1, rot_dim)
+    else:
+        c = cos.float().unsqueeze(2)
+        s = sin.float().unsqueeze(2)
+    x_rot = x[..., :rot_dim].float()
+    rot = torch.cat([-x_rot[..., d_half:], x_rot[..., :d_half]], dim=-1)
+    out_rot = (x_rot * c + rot * s).to(dtype=x.dtype)
+    if rot_dim == x.size(-1):
+        return out_rot
+    return torch.cat([out_rot, x[..., rot_dim:]], dim=-1)
+
+
+def build_qwen3_5_mrope_cos_sin(
+    position_ids_3d: torch.Tensor,
+    *,
+    head_dim: int = 256,
+    rope_theta: float = 10_000_000.0,
+    partial_rotary_factor: float = 0.25,
+    mrope_section: Sequence[int] = (11, 11, 10),
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Computes Qwen3.5 interleaved partial 3D MRoPE ``(cos, sin)`` in float32.
+
+    ``position_ids_3d`` has shape ``[3, S]`` or ``[3, B, S]``.
+    Returns ``(cos, sin)`` of shape ``[1, S, rotary_dim]`` or ``[B, S, rotary_dim]``.
+    """
+    if position_ids_3d.ndim == 2:
+        pos = position_ids_3d.unsqueeze(1).float()
+    elif position_ids_3d.ndim == 3:
+        pos = position_ids_3d.float()
+    else:
+        raise ValueError(f"Expected position_ids_3d of rank 2 or 3, got {tuple(position_ids_3d.shape)}")
+
+    rot_dim = int(head_dim * partial_rotary_factor)
+    inv_freq = 1.0 / (
+        rope_theta
+        ** (torch.arange(0, rot_dim, 2, dtype=torch.int64, device=pos.device).float() / float(rot_dim))
+    )
+    freqs = pos.unsqueeze(-1) * inv_freq.view(1, 1, 1, -1)
+    merged = freqs[0].clone()
+    for axis, offset in ((1, 1), (2, 2)):
+        length = min(int(mrope_section[axis]) * 3, freqs.size(-1))
+        merged[..., offset:length:3] = freqs[axis, ..., offset:length:3]
+    emb = torch.cat([merged, merged], dim=-1)
+    return torch.cos(emb), torch.sin(emb)
+
+
+class Qwen3_5RMSNormGated(nn.Module):
+    """Gated float32-variance RMSNorm used inside Qwen3.5 GatedDeltaNet blocks."""
+
+    def __init__(
+        self,
+        dim: int,
+        eps: float = 1e-6,
+        device: Optional[Union[str, torch.device]] = None,
+    ) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones((dim,), dtype=torch.bfloat16, device=device), requires_grad=False)
+
+    def forward(self, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+        in_dtype = x.dtype
+        xf = x.float()
+        normed = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        scaled = (self.weight * normed.to(in_dtype)).float()
+        return (scaled * F.silu(gate.float())).to(in_dtype)
+
+
+def _l2norm_fp32(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    xf = x.float()
+    return xf * torch.rsqrt((xf * xf).sum(dim=-1, keepdim=True) + eps)
+
+
+def torch_chunk_gated_delta_rule(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    *,
+    chunk_size: int = 64,
+    use_qk_l2norm: bool = True,
+) -> torch.Tensor:
+    """Pure-PyTorch chunked gated delta rule matching HF ``Qwen3_5GatedDeltaNet``."""
+    initial_dtype = query.dtype
+    q_f = _l2norm_fp32(query) if use_qk_l2norm else query.float()
+    k_f = _l2norm_fp32(key) if use_qk_l2norm else key.float()
+    q_t = q_f.transpose(1, 2).contiguous()
+    k_t = k_f.transpose(1, 2).contiguous()
+    v_t = value.transpose(1, 2).contiguous().float()
+    b_t = beta.transpose(1, 2).contiguous().float()
+    g_t = g.transpose(1, 2).contiguous().float()
+
+    batch_size, num_heads, seq_len, k_dim = k_t.shape
+    v_dim = v_t.size(-1)
+    pad_size = (chunk_size - (seq_len % chunk_size)) % chunk_size
+    if pad_size > 0:
+        q_t = F.pad(q_t, (0, 0, 0, pad_size))
+        k_t = F.pad(k_t, (0, 0, 0, pad_size))
+        v_t = F.pad(v_t, (0, 0, 0, pad_size))
+        b_t = F.pad(b_t, (0, pad_size))
+        g_t = F.pad(g_t, (0, pad_size))
+    total_len = seq_len + pad_size
+    num_chunks = total_len // chunk_size
+
+    q_t = q_t * (1.0 / math.sqrt(k_dim))
+    v_beta = v_t * b_t.unsqueeze(-1)
+    k_beta = k_t * b_t.unsqueeze(-1)
+
+    q_c = q_t.view(batch_size, num_heads, num_chunks, chunk_size, k_dim)
+    k_c = k_t.view(batch_size, num_heads, num_chunks, chunk_size, k_dim)
+    k_beta_c = k_beta.view(batch_size, num_heads, num_chunks, chunk_size, k_dim)
+    v_beta_c = v_beta.view(batch_size, num_heads, num_chunks, chunk_size, v_dim)
+    g_c = g_t.view(batch_size, num_heads, num_chunks, chunk_size).cumsum(dim=-1)
+
+    strict_upper = torch.triu(
+        torch.ones((chunk_size, chunk_size), dtype=torch.bool, device=query.device),
+        diagonal=0,
+    )
+    decay_mask = (g_c.unsqueeze(-1) - g_c.unsqueeze(-2)).tril().exp().tril()
+    lhs = ((k_beta_c @ k_c.transpose(-1, -2)) * decay_mask).masked_fill(strict_upper, 0.0)
+    lhs = lhs + torch.eye(chunk_size, dtype=lhs.dtype, device=lhs.device)
+    rhs = torch.cat([v_beta_c, k_beta_c * g_c.exp().unsqueeze(-1)], dim=-1)
+    solved = torch.linalg.solve_triangular(lhs, rhs, upper=False, unitriangular=True)
+    v_resolved, k_cumdecay = torch.split(solved, [v_dim, k_dim], dim=-1)
+
+    state = torch.zeros((batch_size, num_heads, k_dim, v_dim), dtype=torch.float32, device=query.device)
+    causal_upper = torch.triu(
+        torch.ones((chunk_size, chunk_size), dtype=torch.bool, device=query.device),
+        diagonal=1,
+    )
+    out_chunks = []
+    for i in range(num_chunks):
+        q_i = q_c[:, :, i]
+        k_i = k_c[:, :, i]
+        v_i = v_resolved[:, :, i]
+        g_i = g_c[:, :, i]
+        a_i = ((q_i @ k_i.transpose(-1, -2)) * decay_mask[:, :, i]).masked_fill(causal_upper, 0.0)
+        v_new = v_i - (k_cumdecay[:, :, i] @ state)
+        out_i = ((q_i * g_i.exp().unsqueeze(-1)) @ state) + (a_i @ v_new)
+        out_chunks.append(out_i)
+        g_last = g_i[:, :, -1:]
+        state = state * g_last.unsqueeze(-1).exp() + (
+            (k_i * (g_last - g_i).exp().unsqueeze(-1)).transpose(-1, -2) @ v_new
+        )
+
+    out = torch.stack(out_chunks, dim=2).reshape(batch_size, num_heads, total_len, v_dim)[:, :, :seq_len]
+    return out.transpose(1, 2).contiguous().to(dtype=initial_dtype)
+
+
+class Qwen3_5GatedDeltaNet(nn.Module):
+    """Linear-attention GatedDeltaNet token mixer for Qwen3.5 hybrid layers."""
+
+    def __init__(
+        self,
+        *,
+        hidden_size: int = 2048,
+        num_k_heads: int = 16,
+        num_v_heads: int = 16,
+        head_k_dim: int = 128,
+        head_v_dim: int = 128,
+        conv_kernel_size: int = 4,
+        rms_norm_eps: float = 1e-6,
+        device: Optional[Union[str, torch.device]] = None,
+    ) -> None:
+        super().__init__()
+        self.hidden_size = hidden_size
+        self.num_k_heads = num_k_heads
+        self.num_v_heads = num_v_heads
+        self.head_k_dim = head_k_dim
+        self.head_v_dim = head_v_dim
+        self.key_dim = num_k_heads * head_k_dim
+        self.value_dim = num_v_heads * head_v_dim
+        self.conv_dim = self.key_dim * 2 + self.value_dim
+        self.conv_kernel_size = conv_kernel_size
+
+        self.in_proj_qkv = mark_sliceable(
+            nn.Linear(hidden_size, self.conv_dim, bias=False, device=device, dtype=torch.bfloat16)
+        )
+        self.in_proj_z = mark_sliceable(
+            nn.Linear(hidden_size, self.value_dim, bias=False, device=device, dtype=torch.bfloat16)
+        )
+        self.in_proj_b = nn.Linear(hidden_size, num_v_heads, bias=False, device=device, dtype=torch.bfloat16)
+        self.in_proj_a = nn.Linear(hidden_size, num_v_heads, bias=False, device=device, dtype=torch.bfloat16)
+        self.conv1d = nn.Conv1d(
+            in_channels=self.conv_dim,
+            out_channels=self.conv_dim,
+            kernel_size=conv_kernel_size,
+            groups=self.conv_dim,
+            padding=conv_kernel_size - 1,
+            bias=False,
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        self.dt_bias = nn.Parameter(torch.ones((num_v_heads,), dtype=torch.bfloat16, device=device), requires_grad=False)
+        self.A_log = nn.Parameter(torch.zeros((num_v_heads,), dtype=torch.bfloat16, device=device), requires_grad=False)
+        self.norm = Qwen3_5RMSNormGated(head_v_dim, eps=rms_norm_eps, device=device)
+        self.out_proj = mark_sliceable(
+            nn.Linear(self.value_dim, hidden_size, bias=False, device=device, dtype=torch.bfloat16)
+        )
+        self.requires_grad_(False)
+
+    def bind_weights(self, binder: WeightBinder) -> None:
+        binder.sub("in_proj_qkv", self.in_proj_qkv)
+        binder.sub("in_proj_z", self.in_proj_z)
+        binder.sub("in_proj_b", self.in_proj_b)
+        binder.sub("in_proj_a", self.in_proj_a)
+        binder.param("conv1d.weight", self.conv1d.weight)
+        binder.param("dt_bias", self.dt_bias)
+        binder.param("A_log", self.A_log)
+        binder.sub("norm", self.norm)
+        binder.sub("out_proj", self.out_proj)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        valid_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if valid_mask is not None:
+            hidden_states = hidden_states * valid_mask.to(dtype=hidden_states.dtype).unsqueeze(-1)
+        bsz, seq_len, _ = hidden_states.shape
+        mixed_qkv = self.in_proj_qkv(hidden_states).transpose(1, 2)
+        mixed_qkv = F.silu(self.conv1d(mixed_qkv)[:, :, :seq_len]).transpose(1, 2)
+        query, key, value = torch.split(mixed_qkv, [self.key_dim, self.key_dim, self.value_dim], dim=-1)
+        query = query.view(bsz, seq_len, self.num_k_heads, self.head_k_dim)
+        key = key.view(bsz, seq_len, self.num_k_heads, self.head_k_dim)
+        value = value.view(bsz, seq_len, self.num_v_heads, self.head_v_dim)
+        if self.num_v_heads > self.num_k_heads:
+            rep = self.num_v_heads // self.num_k_heads
+            query = query.repeat_interleave(rep, dim=2)
+            key = key.repeat_interleave(rep, dim=2)
+
+        z = self.in_proj_z(hidden_states).view(bsz, seq_len, self.num_v_heads, self.head_v_dim)
+        beta = self.in_proj_b(hidden_states).sigmoid()
+        g = -self.A_log.float().exp() * F.softplus(self.in_proj_a(hidden_states).float() + self.dt_bias.float())
+
+        core = torch_chunk_gated_delta_rule(query, key, value, g=g, beta=beta, use_qk_l2norm=True)
+        normed = self.norm(core.reshape(-1, self.head_v_dim), z.reshape(-1, self.head_v_dim))
+        return self.out_proj(normed.view(bsz, seq_len, self.value_dim))
+
+
+class Qwen3_5GatedAttention(nn.Module):
+    """Full causal GQA self-attention with per-head output sigmoid gate and partial MRoPE."""
+
+    def __init__(
+        self,
+        *,
+        hidden_size: int = 2048,
+        num_heads: int = 8,
+        num_kv_heads: int = 2,
+        head_dim: int = 256,
+        rms_norm_eps: float = 1e-6,
+        attention_bias: bool = False,
+        device: Optional[Union[str, torch.device]] = None,
+    ) -> None:
+        super().__init__()
+        self.hidden_size = hidden_size
+        self.num_heads = num_heads
+        self.num_kv_heads = num_kv_heads
+        self.head_dim = head_dim
+        q_dim = num_heads * head_dim
+        kv_dim = num_kv_heads * head_dim
+
+        self.q_proj = mark_sliceable(
+            nn.Linear(hidden_size, q_dim * 2, bias=attention_bias, device=device, dtype=torch.bfloat16)
+        )
+        self.k_proj = mark_sliceable(
+            nn.Linear(hidden_size, kv_dim, bias=attention_bias, device=device, dtype=torch.bfloat16)
+        )
+        self.v_proj = mark_sliceable(
+            nn.Linear(hidden_size, kv_dim, bias=attention_bias, device=device, dtype=torch.bfloat16)
+        )
+        self.o_proj = mark_sliceable(
+            nn.Linear(q_dim, hidden_size, bias=attention_bias, device=device, dtype=torch.bfloat16)
+        )
+        self.q_norm = GemmaRMSNorm(head_dim, eps=rms_norm_eps, device=device)
+        self.k_norm = GemmaRMSNorm(head_dim, eps=rms_norm_eps, device=device)
+        self.requires_grad_(False)
+
+    def bind_weights(self, binder: WeightBinder) -> None:
+        binder.sub("q_proj", self.q_proj)
+        binder.sub("k_proj", self.k_proj)
+        binder.sub("v_proj", self.v_proj)
+        binder.sub("o_proj", self.o_proj)
+        binder.sub("q_norm", self.q_norm)
+        binder.sub("k_norm", self.k_norm)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        rope_cos: torch.Tensor,
+        rope_sin: torch.Tensor,
+        valid_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        bsz, seq_len, _ = hidden_states.shape
+        q_raw, gate = self.q_proj(hidden_states).view(bsz, seq_len, self.num_heads, self.head_dim * 2).chunk(2, dim=-1)
+        gate = gate.reshape(bsz, seq_len, self.num_heads * self.head_dim)
+
+        q = self.q_norm(q_raw)
+        k = self.k_norm(self.k_proj(hidden_states).view(bsz, seq_len, self.num_kv_heads, self.head_dim))
+        v = self.v_proj(hidden_states).view(bsz, seq_len, self.num_kv_heads, self.head_dim)
+
+        q = apply_partial_rope_cos_sin(q, rope_cos, rope_sin)
+        k = apply_partial_rope_cos_sin(k, rope_cos, rope_sin)
+
+        groups = self.num_heads // self.num_kv_heads
+        k_exp = k.transpose(1, 2).repeat_interleave(groups, dim=1) if groups > 1 else k.transpose(1, 2)
+        v_exp = v.transpose(1, 2).repeat_interleave(groups, dim=1) if groups > 1 else v.transpose(1, 2)
+
+        if valid_mask is None:
+            attn = F.scaled_dot_product_attention(q.transpose(1, 2), k_exp, v_exp, is_causal=True)
+        else:
+            causal = torch.ones((seq_len, seq_len), dtype=torch.bool, device=hidden_states.device).tril()
+            allow = causal.unsqueeze(0) & valid_mask.bool().unsqueeze(1)
+            diag = torch.eye(seq_len, dtype=torch.bool, device=hidden_states.device).unsqueeze(0)
+            allow = allow | (~valid_mask.bool().unsqueeze(2) & diag)
+            attn = F.scaled_dot_product_attention(q.transpose(1, 2), k_exp, v_exp, attn_mask=allow.unsqueeze(1))
+
+        out = attn.transpose(1, 2).reshape(bsz, seq_len, self.num_heads * self.head_dim)
+        out = (out.float() * torch.sigmoid(gate.float())).to(dtype=hidden_states.dtype)
+        return self.o_proj(out)
+
+
+class Qwen3_5DecoderLayer(nn.Module):
+    """Hybrid Qwen3.5 decoder block supporting either ``linear_attention`` or ``full_attention``."""
+
+    def __init__(
+        self,
+        *,
+        layer_type: str,
+        hidden_size: int = 2048,
+        intermediate_size: int = 6144,
+        num_heads: int = 8,
+        num_kv_heads: int = 2,
+        head_dim: int = 256,
+        linear_num_k_heads: int = 16,
+        linear_num_v_heads: int = 16,
+        linear_head_k_dim: int = 128,
+        linear_head_v_dim: int = 128,
+        linear_conv_kernel_dim: int = 4,
+        rms_norm_eps: float = 1e-6,
+        attention_bias: bool = False,
+        device: Optional[Union[str, torch.device]] = None,
+    ) -> None:
+        super().__init__()
+        if layer_type not in ("linear_attention", "full_attention"):
+            raise ValueError(f"Unsupported Qwen3.5 layer_type {layer_type!r}")
+        self.layer_type = layer_type
+        self.input_layernorm = GemmaRMSNorm(hidden_size, eps=rms_norm_eps, device=device)
+        if layer_type == "linear_attention":
+            self.linear_attn: Optional[Qwen3_5GatedDeltaNet] = mark_sliceable(
+                Qwen3_5GatedDeltaNet(
+                    hidden_size=hidden_size,
+                    num_k_heads=linear_num_k_heads,
+                    num_v_heads=linear_num_v_heads,
+                    head_k_dim=linear_head_k_dim,
+                    head_v_dim=linear_head_v_dim,
+                    conv_kernel_size=linear_conv_kernel_dim,
+                    rms_norm_eps=rms_norm_eps,
+                    device=device,
+                )
+            )
+            self.self_attn: Optional[Qwen3_5GatedAttention] = None
+        else:
+            self.linear_attn = None
+            self.self_attn = mark_sliceable(
+                Qwen3_5GatedAttention(
+                    hidden_size=hidden_size,
+                    num_heads=num_heads,
+                    num_kv_heads=num_kv_heads,
+                    head_dim=head_dim,
+                    rms_norm_eps=rms_norm_eps,
+                    attention_bias=attention_bias,
+                    device=device,
+                )
+            )
+        self.post_attention_layernorm = GemmaRMSNorm(hidden_size, eps=rms_norm_eps, device=device)
+        self.gate_proj = mark_sliceable(
+            nn.Linear(hidden_size, intermediate_size, bias=False, device=device, dtype=torch.bfloat16)
+        )
+        self.up_proj = mark_sliceable(
+            nn.Linear(hidden_size, intermediate_size, bias=False, device=device, dtype=torch.bfloat16)
+        )
+        self.down_proj = mark_sliceable(
+            nn.Linear(intermediate_size, hidden_size, bias=False, device=device, dtype=torch.bfloat16)
+        )
+        self.requires_grad_(False)
+
+    def bind_weights(self, binder: WeightBinder) -> None:
+        binder.sub("input_layernorm", self.input_layernorm)
+        if self.linear_attn is not None:
+            binder.sub("linear_attn", self.linear_attn)
+        if self.self_attn is not None:
+            binder.sub("self_attn", self.self_attn)
+        binder.sub("post_attention_layernorm", self.post_attention_layernorm)
+        binder.sub("mlp.gate_proj", self.gate_proj)
+        binder.sub("mlp.up_proj", self.up_proj)
+        binder.sub("mlp.down_proj", self.down_proj)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        rope_cos: torch.Tensor,
+        rope_sin: torch.Tensor,
+        valid_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        normed = self.input_layernorm(hidden_states)
+        if self.linear_attn is not None:
+            mixed = self.linear_attn(normed, valid_mask=valid_mask)
+        else:
+            assert self.self_attn is not None
+            mixed = self.self_attn(normed, rope_cos, rope_sin, valid_mask=valid_mask)
+        hidden_states = hidden_states + mixed
+        h_mlp = self.post_attention_layernorm(hidden_states)
+        out = hidden_states + self.down_proj(F.silu(self.gate_proj(h_mlp)) * self.up_proj(h_mlp))
+        if valid_mask is not None:
+            out = out * valid_mask.unsqueeze(-1).to(dtype=out.dtype)
+        return out
