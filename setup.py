@@ -113,7 +113,7 @@ def _build_cuda_extension(out_so: pathlib.Path) -> None:
         [pathlib.Path(__file__).stat().st_mtime] + [h.stat().st_mtime for h in (root / "csrc").glob("*.h")]
     )
 
-    cu_sources = ["csrc/tsc_pool.cu", "csrc/rtc_ring.cu"]
+    cu_sources = ["csrc/tsc_pool.cu", "csrc/rtc_ring.cu", "csrc/fused_ops.cu"]
     cpp_sources = ["csrc/scheduler.cpp", "csrc/bindings.cpp"]
     obj_files: List[str] = []
     compile_jobs = []

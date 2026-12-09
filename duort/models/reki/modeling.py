@@ -28,7 +28,9 @@ from ..layers import (
     Qwen3VLVisionBlock,
     Qwen3VLVisionPatchMerger,
     Qwen3_5DecoderLayer,
+    apply_ada_rmsnorm_modulation,
     apply_partial_rope_cos_sin,
+    apply_rmsnorm,
     build_qwen3_5_mrope_cos_sin,
     calibrate_fp8_submodules,
 )
@@ -835,19 +837,13 @@ class _RegisterAdaRMSNorm(nn.Module):
         binder.sub("dense", self.dense)
         binder.param("register_weight", self.register_weight)
 
-    def _norm(self, x: torch.Tensor) -> torch.Tensor:
-        var = torch.mean(torch.square(x.float()), dim=-1, keepdim=True)
-        return x.float() * torch.rsqrt(var + self.eps)
-
     def forward_register(self, x: torch.Tensor) -> torch.Tensor:
-        return (self._norm(x) * (1.0 + self.register_weight.float())).to(dtype=x.dtype)
+        return apply_rmsnorm(x, self.register_weight, eps=self.eps, unit_offset=True)
 
     def forward_action(self, x: torch.Tensor, modulation: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        if modulation.ndim == 2 and x.ndim == 3:
-            modulation = modulation.unsqueeze(1)
-        scale, shift, gate = modulation.chunk(3, dim=-1)
-        normed = (self._norm(x) * (1.0 + scale.float()) + shift.float()).to(dtype=x.dtype)
-        return normed, gate.to(dtype=x.dtype)
+        m3 = modulation.unsqueeze(1) if (modulation.ndim == 2 and x.ndim == 3) else modulation
+        normed = apply_ada_rmsnorm_modulation(x, m3, eps=self.eps)
+        return normed, m3[..., 2 * self.dim :].to(dtype=x.dtype)
 
 
 class _RekiExpertLayer(nn.Module):

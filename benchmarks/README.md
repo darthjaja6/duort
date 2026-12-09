@@ -93,10 +93,15 @@ Static-trained [`Fisher-Wang/lingbot-vla-v2-6b-libero-full-step6000`](https://hu
 
 | Model (Deadline) | 1-Robot Latency (`P50`) | Max Streams at SLO (`P99`) | Zero-Underrun Capacity (`P99`) | Peak VRAM | Raw Log |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| `lerobot/pi05_base` (35 ms) | **22.5 ms** vs. 147.0 ms (6.5x) | **1** (**23.9 ms** vs. 271.6 ms, 11.4x) | **2** (**44.3 ms** vs. 181.6 ms) | 5.55 GB | [`json`](./results_rtx4090_1gpu.json) |
-| `nvidia/GR00T-N1.7-3B` (35 ms) | **12.8 ms** vs. 31.6 ms (2.5x) | **8** (**33.9 ms** vs. 75.8 ms, 2.2x) | **8** (**33.9 ms** vs. 75.8 ms) | 4.84 GB | [`json`](./results_gr00t_n17_rtx4090_1gpu.json) |
-| `nvidia/GR00T-N1.5-3B` (25 ms) | **8.8 ms** vs. 24.8 ms (2.8x) | **8** (**24.0 ms** vs. 43.7 ms, 1.8x) | **20** (**31.5 ms** vs. 100.9 ms) | 3.89 GB | [`json`](./results_gr00t_n15_rtx4090_1gpu.json) |
-| `lerobot/smolvla_base` (25 ms) | **8.7 ms** vs. 98.6 ms (11.3x) | **8** (**24.4 ms** vs. 136.1 ms, 5.6x) | **12** (**28.7 ms** vs. 177.9 ms) | 0.98 GB | [`json`](./results_smolvla_rtx4090_1gpu.json) |
+| `lerobot/pi05_base` (35 ms) | **19.1 ms** vs. 70.7 ms (3.7x) | **1** (**20.9 ms** vs. 104.6 ms, 5.0x) | **2** (**37.5 ms** vs. 115.0 ms) | 6.31 GB | [`json`](./results_rtx4090_1gpu.json) |
+| `Spirit-AI-robotics/Spirit-v1.8-Franka` (35 ms) | **16.3 ms** vs. 87.1 ms (5.4x) | **2** (**34.0 ms** vs. 117.1 ms, 3.4x) | **8** (**43.2 ms** vs. 170.0 ms) | 9.76 GB | [`json`](./results_spirit_v18_rtx4090_1gpu.json) |
+| `allenai/MolmoAct2-LIBERO` (35 ms) | **33.1 ms** vs. 163.4 ms (4.9x) | **1** (**34.6 ms** vs. 195.3 ms, 5.6x) | **1** (**34.6 ms** vs. 195.3 ms) | 10.36 GB | [`json`](./results_molmoact2_rtx4090_1gpu.json) |
+| `nvidia/GR00T-N1.7-3B` (35 ms) | **10.0 ms** vs. 28.7 ms (2.9x) | **8** (**33.8 ms** vs. 60.0 ms, 1.8x) | **8** (**33.8 ms** vs. 60.0 ms) | 4.84 GB | [`json`](./results_gr00t_n17_rtx4090_1gpu.json) |
+| `nvidia/GR00T-N1.5-3B` (25 ms) | **6.5 ms** vs. 23.4 ms (3.6x) | **12** (**24.5 ms** vs. 48.9 ms, 2.0x) | **20** (**33.5 ms** vs. 102.2 ms) | 3.89 GB | [`json`](./results_gr00t_n15_rtx4090_1gpu.json) |
+| `kyutai/reki-2b-libero` (35 ms) | **13.0 ms** vs. 38.5 ms (3.0x) | **8** (**34.0 ms** vs. 112.0 ms, 3.3x) | **20** (**39.6 ms** vs. 110.5 ms) | 4.09 GB | [`json`](./results_reki_rtx4090_1gpu.json) |
+| `lambda-humanoid/lambda0-midtrain-100k` (35 ms) | **30.9 ms** vs. 38.2 ms (1.2x) | **1** (**32.4 ms** vs. 54.4 ms, 1.7x) | **1** (**32.4 ms** vs. 54.4 ms) | 4.70 GB | [`json`](./results_lambda0_rtx4090_1gpu.json) |
+| `lerobot/xvla-libero` (25 ms) | **19.8 ms** vs. 30.6 ms (1.5x) | **1** (**21.1 ms** vs. 35.8 ms, 1.7x) | **2** (**38.1 ms** vs. 62.4 ms) | 1.42 GB | [`json`](./results_xvla_rtx4090_1gpu.json) |
+| `lerobot/smolvla_base` (25 ms) | **8.4 ms** vs. 35.2 ms (4.2x) | **8** (**23.8 ms** vs. 77.6 ms, 3.3x) | **20** (**38.0 ms** vs. 96.7 ms) | 1.25 GB | [`json`](./results_smolvla_rtx4090_1gpu.json) |
 
 6B Sparse-MoE `LingBot-VLA2` (`~75 ms` per `10`-step Fast pass on `1x RTX 4090`) operates closed-loop at `4 Hz` (`K = 5`) across up to `4` concurrent robots with `0` underruns (`75.2–100.8 ms` `P50` vs. `417.4–482.1 ms` synchronous PyTorch; see Section 1.5 above).
 
@@ -134,8 +139,13 @@ Static-trained [`Fisher-Wang/lingbot-vla-v2-6b-libero-full-step6000`](https://hu
 ```bash
 # Standardized single-GPU model scorecard (1x RTX 4090)
 python -m benchmarks.run_suite --model lerobot/pi05_base --mode colocated --deadline-ms 35 --streams 1,2,4,8
+python -m benchmarks.run_suite --model Spirit-AI-robotics/Spirit-v1.8-Franka --mode colocated --deadline-ms 35 --streams 1,2,4,8
+python -m benchmarks.run_suite --model allenai/MolmoAct2-LIBERO --mode colocated --deadline-ms 35 --streams 1,2,4
 python -m benchmarks.run_suite --model nvidia/GR00T-N1.7-3B --embodiment-tag REAL_G1 --mode colocated --deadline-ms 35 --streams 1,2,4,8,12,16,20
 python -m benchmarks.run_suite --model nvidia/GR00T-N1.5-3B --mode colocated --deadline-ms 25 --streams 1,2,4,8,12,16,20
+python -m benchmarks.run_suite --model kyutai/reki-2b-libero --mode colocated --deadline-ms 35 --streams 1,2,4,8,12,16,20
+python -m benchmarks.run_suite --model lambda-humanoid/lambda0-midtrain-100k --mode colocated --deadline-ms 35 --streams 1,2,4,8
+python -m benchmarks.run_suite --model lerobot/xvla-libero --mode colocated --deadline-ms 25 --streams 1,2,4,8
 python -m benchmarks.run_suite --model lerobot/smolvla_base --mode colocated --deadline-ms 25 --streams 1,4,8,12,16,20
 
 # Multi-GPU disaggregation & pipeline parallelism suites

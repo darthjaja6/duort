@@ -16,11 +16,11 @@ from ..layers import (
     FP8Linear,
     GemmaRMSNorm,
     SigLIPVisionTower,
-    apply_rope_1d,
+    apply_rope_cos_sin,
+    build_rope_1d_cos_sin,
     calibrate_fp8_submodules,
-    merge_attention_lse,
+    merge_suffix_self_attention,
     sinusoidal_time_embedding,
-    suffix_self_attention_with_lse,
 )
 from .config import Pi05Config, _PALIGEMMA_TOKENIZER_REPO, discretize_pi05_state, encode_pi05_prompt_ids
 from .processor import Pi05Processor
@@ -44,6 +44,8 @@ class _GemmaSlowAttn(nn.Module):
         self,
         x: torch.Tensor,
         pos_ids: torch.Tensor,
+        pos_cos: torch.Tensor,
+        pos_sin: torch.Tensor,
         seq_lens: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         B, S, _ = x.shape
@@ -51,8 +53,8 @@ class _GemmaSlowAttn(nn.Module):
         q = self.q_proj(h).view(B, S, self.num_heads, self.head_dim)
         k = self.k_proj(h).view(B, S, self.num_kv_heads, self.head_dim)
         v = self.v_proj(h).view(B, S, self.num_kv_heads, self.head_dim)
-        q = apply_rope_1d(q, pos_ids)
-        k = apply_rope_1d(k, pos_ids)
+        q = apply_rope_cos_sin(q, pos_cos, pos_sin)
+        k = apply_rope_cos_sin(k, pos_cos, pos_sin)
         groups = self.num_heads // self.num_kv_heads
         k_exp = k.transpose(1, 2).repeat_interleave(groups, dim=1)
         v_exp = v.transpose(1, 2).repeat_interleave(groups, dim=1)
@@ -108,9 +110,11 @@ class Pi05GemmaLayer(nn.Module):
         self,
         x: torch.Tensor,
         pos_ids: torch.Tensor,
+        pos_cos: torch.Tensor,
+        pos_sin: torch.Tensor,
         seq_lens: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        x, k, v = self.attn(x, pos_ids, seq_lens)
+        x, k, v = self.attn(x, pos_ids, pos_cos, pos_sin, seq_lens)
         x = x + self.down_proj(self.mlp_up(x))
         return x, k, v
 
@@ -296,8 +300,9 @@ class Pi05SlowStage(SlowBackbone):
             if self.is_first_stage
             else obs_or_hidden
         )
+        pos_cos, pos_sin = build_rope_1d_cos_sin(self.pos_ids, self.cfg.head_dim)
         for local_i, layer in enumerate(self.layers):
-            x, k, v = layer(x, self.pos_ids, seq_lens)
+            x, k, v = layer(x, self.pos_ids, pos_cos, pos_sin, seq_lens)
             ctx.write_layer_kv(self.layer_start + local_i, k, v)
         if self.is_last_stage and self.final_norm is not None:
             x = self.final_norm(x)
@@ -385,29 +390,27 @@ class Pi05ExpertLayer(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
-        cond: torch.Tensor,
-        pos_ids: torch.Tensor,
+        mod_in: torch.Tensor,
+        mod_post: torch.Tensor,
+        rope_cos: torch.Tensor,
+        rope_sin: torch.Tensor,
         state: SemanticStateView,
         layer_idx: int,
     ) -> torch.Tensor:
         B, Q_len, _ = x.shape
-        h, gate_attn = self.input_layernorm(x, cond)
+        h, gate_attn = self.input_layernorm(x, mod_in)
         qkv = self.qkv_proj(h)
         q, k_suf, v_suf = qkv.split([self.q_dim, self.kv_dim, self.kv_dim], dim=-1)
-        q = q.view(B, Q_len, self.num_heads, self.head_dim)
-        k_suf = k_suf.view(B, Q_len, self.num_kv_heads, self.head_dim)
+        q = apply_rope_cos_sin(q.view(B, Q_len, self.num_heads, self.head_dim), rope_cos, rope_sin)
+        k_suf = apply_rope_cos_sin(k_suf.view(B, Q_len, self.num_kv_heads, self.head_dim), rope_cos, rope_sin)
         v_suf = v_suf.view(B, Q_len, self.num_kv_heads, self.head_dim)
 
-        q = apply_rope_1d(q, pos_ids)
-        k_suf = apply_rope_1d(k_suf, pos_ids)
-
-        # Zero-copy Split-KV Attention: Paged TSC prefix + 50x50 suffix self-attention via exact LSE
+        # Zero-copy Split-KV Attention: Paged TSC prefix + suffix self-attention via exact FP32 LSE merge
         out_pre, lse_pre = state.cross_attend(q, layer_idx, return_lse=True)  # type: ignore[misc]
-        out_suf, lse_suf = suffix_self_attention_with_lse(q, k_suf, v_suf, causal=False)
-        attn_out = merge_attention_lse(out_pre, lse_pre, out_suf, lse_suf)
+        attn_out = merge_suffix_self_attention(q, k_suf, v_suf, out_pre, lse_pre, causal=False)
 
         x = x + self.o_proj(attn_out.reshape(B, Q_len, self.q_dim)) * gate_attn
-        h2, gate_mlp = self.post_attention_layernorm(x, cond)
+        h2, gate_mlp = self.post_attention_layernorm(x, mod_post)
         gate, up = self.gate_up_proj(h2).chunk(2, dim=-1)
         mlp_out = self.down_proj(F.gelu(gate, approximate="tanh") * up)
         return x + mlp_out * gate_mlp
@@ -562,20 +565,38 @@ class Pi05FastHead(FlowFastHead):
 
         calibrate_fp8_submodules(self, _cal_pass)
 
+    def _compute_step_modulations(
+        self,
+    ) -> Tuple[List[List[Tuple[torch.Tensor, torch.Tensor]]], List[torch.Tensor]]:
+        num_steps = int(self.num_flow_steps)
+        cond_all = F.silu(self.time_mlp_out(F.silu(self.time_mlp_in(self.step_sin_embs[:num_steps]))))
+        layer_mods_by_step: List[List[Tuple[torch.Tensor, torch.Tensor]]] = [[] for _ in range(num_steps)]
+        for layer in self.layers:
+            assert isinstance(layer, Pi05ExpertLayer)
+            m_in = layer.input_layernorm.project_modulation(cond_all)
+            m_post = layer.post_attention_layernorm.project_modulation(cond_all)
+            for s_i in range(num_steps):
+                layer_mods_by_step[s_i].append((m_in[s_i : s_i + 1], m_post[s_i : s_i + 1]))
+        f_all = self.final_norm.project_modulation(cond_all)
+        final_mods = [f_all[s_i : s_i + 1] for s_i in range(num_steps)]
+        return layer_mods_by_step, final_mods
+
     def _step_velocity(
         self,
         x_t: torch.Tensor,
         step_idx: int,
-        pos_ids: torch.Tensor,
+        rope_cos: torch.Tensor,
+        rope_sin: torch.Tensor,
+        layer_mods_by_step: List[List[Tuple[torch.Tensor, torch.Tensor]]],
+        final_mods: List[torch.Tensor],
         state: SemanticStateView,
     ) -> torch.Tensor:
-        B = x_t.size(0)
-        sin_emb = self.step_sin_embs[step_idx : step_idx + 1].expand(B, -1)
-        cond = F.silu(self.time_mlp_out(F.silu(self.time_mlp_in(sin_emb))))
         h = self.action_in_proj(x_t.to(torch.bfloat16))
+        step_mods = layer_mods_by_step[step_idx]
         for idx, layer in enumerate(self.layers):
-            h = layer(h, cond, pos_ids, state, idx)
-        h, _ = self.final_norm(h, cond)
+            mod_in, mod_post = step_mods[idx]
+            h = layer(h, mod_in, mod_post, rope_cos, rope_sin, state, idx)
+        h, _ = self.final_norm(h, final_mods[step_idx])
         return self.action_out_proj(h).float()
 
     def prepare_flow_velocity(
@@ -585,7 +606,11 @@ class Pi05FastHead(FlowFastHead):
     ) -> Callable[[torch.Tensor, int], torch.Tensor]:
         del fast_obs
         pos_ids = state.seq_lens.to(torch.int64).unsqueeze(1) + self.suffix_offsets.unsqueeze(0)
-        return lambda x_t, step: self._step_velocity(x_t, step, pos_ids, state)
+        rope_cos, rope_sin = build_rope_1d_cos_sin(pos_ids, self.cfg.head_dim)
+        layer_mods_by_step, final_mods = self._compute_step_modulations()
+        return lambda x_t, step: self._step_velocity(
+            x_t, step, rope_cos, rope_sin, layer_mods_by_step, final_mods, state
+        )
 
 
 def build_pi05(

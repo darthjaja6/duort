@@ -615,15 +615,18 @@ class GR00TDiTBlock(nn.Module):
         v = self.to_v(vl_embs).view(B, S, self.heads, self.head_dim).transpose(1, 2)
         return k, v
 
+    def project_modulation(self, temb_silu: torch.Tensor) -> torch.Tensor:
+        return self.ada_linear(temb_silu)
+
     def forward(
         self,
         x: torch.Tensor,
-        temb: torch.Tensor,
+        ada_mod: torch.Tensor,
         cross_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         cross_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         B, T, D = x.shape
-        scale, shift = self.ada_linear(F.silu(temb)).chunk(2, dim=-1)
+        scale, shift = ada_mod.chunk(2, dim=-1)
         h = (self.norm1(x.float()) * (1.0 + scale.float().unsqueeze(1)) + shift.float().unsqueeze(1)).to(
             torch.bfloat16
         )
@@ -791,11 +794,11 @@ class GR00TFastHead(FlowFastHead):
             if eff_seq < S:
                 valid = torch.arange(S, device=device).view(1, S, 1) < seq_t.view(B, 1, 1)
                 dummy_vl = torch.where(valid, dummy_vl, torch.zeros_like(dummy_vl))
-            st_tok, fut_tok, c_kvs, c_masks = self._prepare_dit_context(
+            st_tok, fut_tok, c_kvs, c_masks, step_taus, blk_mods, fin_mods = self._prepare_dit_context(
                 dummy_obs, dummy_vl, seq_lens=seq_t
             )
             step_fn = lambda x_t, step: self._dit_step_velocity(
-                x_t, step, st_tok, fut_tok, c_kvs, c_masks
+                x_t, step, st_tok, fut_tok, c_kvs, c_masks, step_taus, blk_mods, fin_mods
             )
             self.integrate_flow(step_fn, dummy_noise)
             if p_len > 0:
@@ -804,18 +807,37 @@ class GR00TFastHead(FlowFastHead):
 
         calibrate_fp8_submodules(self, _cal_pass)
 
-    def _encode_dit_timestep(self, t_disc: int, batch_size: int, device: torch.device) -> torch.Tensor:
-        angles = float(t_disc) * self.dit_time_freqs
-        proj = torch.cat([torch.cos(angles), torch.sin(angles)], dim=-1).to(torch.bfloat16)
-        temb = self.time_fc2(F.silu(self.time_fc1(proj.unsqueeze(0))))
-        return temb.expand(batch_size, -1)
+    def _compute_step_modulations(
+        self,
+        device: torch.device,
+    ) -> Tuple[List[torch.Tensor], List[List[torch.Tensor]], List[torch.Tensor]]:
+        num_steps = int(self.num_flow_steps)
+        step_ids = torch.arange(num_steps, dtype=torch.float64, device=device)
+        t_discs = torch.floor((step_ids / float(num_steps)) * float(self.cfg.num_timestep_buckets)).to(
+            dtype=torch.float32
+        )
+        dit_angles = t_discs.unsqueeze(1) * self.dit_time_freqs.unsqueeze(0)
+        dit_proj = torch.cat([torch.cos(dit_angles), torch.sin(dit_angles)], dim=-1).to(torch.bfloat16)
+        temb_silu_all = F.silu(self.time_fc2(F.silu(self.time_fc1(dit_proj))))
 
-    def _encode_actions(self, actions: torch.Tensor, t_disc: int) -> torch.Tensor:
+        act_angles = t_discs.unsqueeze(1) * self.act_pos_freqs.unsqueeze(0)
+        taus_all = torch.cat([torch.sin(act_angles), torch.cos(act_angles)], dim=-1).to(torch.bfloat16)
+        step_taus = [taus_all[s_i : s_i + 1] for s_i in range(num_steps)]
+
+        blk_mods_by_step: List[List[torch.Tensor]] = [[] for _ in range(num_steps)]
+        for blk in self.blocks:
+            assert isinstance(blk, GR00TDiTBlock)
+            m_all = blk.project_modulation(temb_silu_all)
+            for s_i in range(num_steps):
+                blk_mods_by_step[s_i].append(m_all[s_i : s_i + 1])
+        fin_all = self.proj_out_1(temb_silu_all)
+        fin_mods = [fin_all[s_i : s_i + 1] for s_i in range(num_steps)]
+        return step_taus, blk_mods_by_step, fin_mods
+
+    def _encode_actions(self, actions: torch.Tensor, tau: torch.Tensor) -> torch.Tensor:
         B, T, _ = actions.shape
         cat = self.embodiment_id
         a_emb = self.act_W1(actions, cat)
-        freqs = float(t_disc) * self.act_pos_freqs
-        tau = torch.cat([torch.sin(freqs), torch.cos(freqs)], dim=-1).to(torch.bfloat16)
         tau_exp = tau.view(1, 1, -1).expand(B, T, -1)
         x = F.silu(self.act_W2(torch.cat([a_emb, tau_exp], dim=-1), cat))
         out = self.act_W3(x, cat)
@@ -836,6 +858,9 @@ class GR00TFastHead(FlowFastHead):
         Optional[torch.Tensor],
         List[Optional[Tuple[torch.Tensor, torch.Tensor]]],
         List[Optional[torch.Tensor]],
+        List[torch.Tensor],
+        List[List[torch.Tensor]],
+        List[torch.Tensor],
     ]:
         B = fast_obs.size(0)
         cat = self.embodiment_id
@@ -884,7 +909,8 @@ class GR00TFastHead(FlowFastHead):
                 else:
                     cross_kvs.append(None)
                     cross_masks.append(None)
-        return state_tok, fut_tok, cross_kvs, cross_masks
+        step_taus, blk_mods_by_step, fin_mods = self._compute_step_modulations(fast_obs.device)
+        return state_tok, fut_tok, cross_kvs, cross_masks, step_taus, blk_mods_by_step, fin_mods
 
     def _dit_step_velocity(
         self,
@@ -894,22 +920,22 @@ class GR00TFastHead(FlowFastHead):
         fut_tok: Optional[torch.Tensor],
         cross_kvs: List[Optional[Tuple[torch.Tensor, torch.Tensor]]],
         cross_masks: List[Optional[torch.Tensor]],
+        step_taus: List[torch.Tensor],
+        blk_mods_by_step: List[List[torch.Tensor]],
+        fin_mods: List[torch.Tensor],
     ) -> torch.Tensor:
-        B = actions_bf16.size(0)
         cat = self.embodiment_id
-        num_steps = int(self.num_flow_steps)
-        t_disc = int((step / float(num_steps)) * self.cfg.num_timestep_buckets)
-        temb = self._encode_dit_timestep(t_disc, B, actions_bf16.device)
-        act_feats = self._encode_actions(actions_bf16, t_disc)
+        act_feats = self._encode_actions(actions_bf16, step_taus[step])
         h = (
             torch.cat([state_tok, fut_tok, act_feats], dim=1)
             if fut_tok is not None
             else torch.cat([state_tok, act_feats], dim=1)
         )
+        step_blk_mods = blk_mods_by_step[step]
         for idx, blk in enumerate(self.blocks):
-            h = blk(h, temb, cross_kvs[idx], cross_masks[idx])
+            h = blk(h, step_blk_mods[idx], cross_kvs[idx], cross_masks[idx])
 
-        shift, scale = self.proj_out_1(F.silu(temb)).chunk(2, dim=-1)
+        shift, scale = fin_mods[step].chunk(2, dim=-1)
         h_norm = (
             self.norm_out(h.float()) * (1.0 + scale.float().unsqueeze(1)) + shift.float().unsqueeze(1)
         ).to(torch.bfloat16)
@@ -922,11 +948,11 @@ class GR00TFastHead(FlowFastHead):
         state: SemanticStateView,
     ) -> Callable[[torch.Tensor, int], torch.Tensor]:
         vl_embs, _delta_sec = state.read_hidden()
-        state_tok, fut_tok, cross_kvs, cross_masks = self._prepare_dit_context(
+        st_tok, fut_tok, c_kvs, c_masks, step_taus, blk_mods, fin_mods = self._prepare_dit_context(
             fast_obs, vl_embs, seq_lens=state.seq_lens
         )
         return lambda x_t, step: self._dit_step_velocity(
-            x_t, step, state_tok, fut_tok, cross_kvs, cross_masks
+            x_t, step, st_tok, fut_tok, c_kvs, c_masks, step_taus, blk_mods, fin_mods
         )
 
 

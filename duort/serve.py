@@ -388,6 +388,12 @@ def add_serve_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--slow-hz", type=float, default=5.0, help="Max background Slow VLM refresh rate per stream")
     parser.add_argument("--fast-hz", type=float, default=20.0, help="Target Fast chunk rate per stream")
     parser.add_argument("--deadline-ms", type=float, default=35.0, help="Fast batching deadline in ms")
+    parser.add_argument(
+        "--max-slice-ms",
+        type=float,
+        default=None,
+        help="Colocated Slow micro-slice budget in ms (defaults to 2.0 in async mode, inf in sync mode)",
+    )
     parser.add_argument("--chunk-size", type=int, default=None, help="Optional override for denoised chunk length")
     parser.add_argument("--action-horizon", type=int, default=None, help="Optional output action chunk length slice")
     parser.add_argument("--num-cameras", type=int, default=None, help="Optional override for active camera count")
@@ -461,6 +467,12 @@ def run_from_args(args: argparse.Namespace) -> None:
     else:
         eff_action_horizon = None
 
+    eff_max_slice_ms = (
+        float(args.max_slice_ms)
+        if args.max_slice_ms is not None
+        else (float("inf") if args.mode == "sync" else 2.0)
+    )
+
     with Engine(
         str(ckpt_dir),
         num_streams=args.streams,
@@ -469,6 +481,7 @@ def run_from_args(args: argparse.Namespace) -> None:
         slow_rate_hz=args.slow_hz,
         fast_rate_hz=args.fast_hz,
         deadline_ms=args.deadline_ms,
+        max_slice_ms=eff_max_slice_ms,
         slow_batch_size=min(4, args.streams),
         fast_precision=prec,
         rtc_inpaint=False,

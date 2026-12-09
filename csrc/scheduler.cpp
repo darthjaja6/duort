@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <set>
@@ -43,10 +44,13 @@ TimeAwareScheduler::TimeAwareScheduler(
       max_fast_batch_size_(max_fast_batch_size),
       slow_frame_seq_len_(slow_frame_seq_len),
       fast_deadline_ns_(static_cast<int64_t>(fast_deadline_ms * 1e6)),
-      init_slice_shadow_ns_(static_cast<int64_t>(max_slice_ms * 1e6)),
+      init_slice_shadow_ns_(std::isfinite(max_slice_ms) ? static_cast<int64_t>(max_slice_ms * 1e6) : 0),
       max_slow_aoi_ns_(static_cast<int64_t>(max_slow_aoi_ms * 1e6)) {
   if (num_streams_ <= 0) {
     throw std::invalid_argument("num_streams must be positive");
+  }
+  if (std::isnan(max_slice_ms) || max_slice_ms <= 0.0) {
+    throw std::invalid_argument("max_slice_ms must be > 0");
   }
   if (fast_devices.empty()) {
     throw std::invalid_argument("fast_devices must be non-empty");
@@ -2020,8 +2024,9 @@ void TimeAwareScheduler::wait_until_logical_ns(int64_t target_ns) {
 }
 
 TimeAwareScheduler::FastBatchPlan TimeAwareScheduler::plan_fast_batch(
-    FastShard& fs, std::vector<FastReq>& pending_fast, int64_t now_ns) {
+    FastShard& fs, std::vector<FastReq>& pending_fast, int64_t now_ns, int32_t ready_streams) {
   const int32_t local_n = static_cast<int32_t>(fs.global_stream_ids.size());
+  const int32_t active_n = std::max<int32_t>(1, std::min(local_n, ready_streams));
   std::sort(pending_fast.begin(), pending_fast.end(), [](const FastReq& a, const FastReq& b) {
     return a.wait_since_ns < b.wait_since_ns;
   });
@@ -2040,7 +2045,7 @@ TimeAwareScheduler::FastBatchPlan TimeAwareScheduler::plan_fast_batch(
     max_deadline_bucket = fs.sorted_buckets.front();
     for (int32_t bkt : fs.sorted_buckets) {
       if (bkt > max_fast_batch_size_) continue;
-      const int32_t eff_n = std::min(bkt, local_n);
+      const int32_t eff_n = std::min(bkt, active_n);
       const double rate = static_cast<double>(fs.runtime_bucket_exec_ns[bkt]) / std::max(1, eff_n);
       if (rate < best_ns_per_req) {
         best_ns_per_req = rate;
@@ -2049,7 +2054,7 @@ TimeAwareScheduler::FastBatchPlan TimeAwareScheduler::plan_fast_batch(
     }
   }
 
-  const int32_t upper_cap = std::min(local_n, max_deadline_bucket);
+  const int32_t upper_cap = std::min(active_n, max_deadline_bucket);
   int32_t rem_feasible = 0;
   for (int32_t bkt : fs.sorted_buckets) {
     if (bkt <= max_fast_batch_size_ && bkt <= max_deadline_bucket &&
@@ -2399,13 +2404,17 @@ void TimeAwareScheduler::colocated_shard_loop(int32_t shard_idx) {
     pending_fast.reserve(local_n);
     int64_t worst_slow_aoi_ns = 0;
     bool any_slow_pending = false;
+    int32_t ready_streams = 0;
 
     for (int32_t i = 0; i < local_n; ++i) {
       const int32_t g_s = fs.global_stream_ids[i];
       std::lock_guard<std::mutex> lk(ingress_[g_s]->mu);
-      if (ingress_[g_s]->fast_pending && ingress_[g_s]->has_published_slow) {
-        pending_fast.push_back(
-            FastReq{i, g_s, ingress_[g_s]->fast_t_obs_ns, ingress_[g_s]->fast_wait_since_ns});
+      if (ingress_[g_s]->has_published_slow) {
+        ++ready_streams;
+        if (ingress_[g_s]->fast_pending) {
+          pending_fast.push_back(
+              FastReq{i, g_s, ingress_[g_s]->fast_t_obs_ns, ingress_[g_s]->fast_wait_since_ns});
+        }
       }
       if (ingress_[g_s]->slow_pending) {
         any_slow_pending = true;
@@ -2455,14 +2464,14 @@ void TimeAwareScheduler::colocated_shard_loop(int32_t shard_idx) {
       constexpr int64_t kPreemptGuardNs = 800000;
       constexpr int64_t kMaxCoalesceWindowNs = 1800000;
 
-      const auto plan = plan_fast_batch(fs, pending_fast, now_ns);
+      const auto plan = plan_fast_batch(fs, pending_fast, now_ns, ready_streams);
       take_fast_count = plan.take_fast_count;
       chosen_bucket = plan.chosen_bucket;
 
       const int64_t cur_exec_ns = fs.runtime_bucket_exec_ns[chosen_bucket];
       const int64_t slice_guard_ns = stg.runtime_slice_shadow_ns + kPreemptGuardNs;
       const int64_t coalesce_window_ns = std::min<int64_t>(kMaxCoalesceWindowNs, fast_deadline_ns_ / 12);
-      const bool want_more_fast_batch = (local_n > 1 && take_fast_count < plan.upper_cap);
+      const bool want_more_fast_batch = (ready_streams > 1 && take_fast_count < plan.upper_cap);
 
       if (slow_work_present && want_more_fast_batch &&
           cur_exec_ns + slice_guard_ns <= plan.remaining_budget_ns) {
@@ -2708,12 +2717,16 @@ void TimeAwareScheduler::fast_disagg_shard_loop(int32_t shard_idx) {
     const int64_t now_ns = this->now_ns();
 
     pending_fast.clear();
+    int32_t ready_streams = 0;
     for (int32_t i = 0; i < local_n; ++i) {
       const int32_t g_s = fs.global_stream_ids[i];
       std::lock_guard<std::mutex> lk(ingress_[g_s]->mu);
-      if (ingress_[g_s]->fast_pending && ingress_[g_s]->has_published_slow) {
-        pending_fast.push_back(
-            FastReq{i, g_s, ingress_[g_s]->fast_t_obs_ns, ingress_[g_s]->fast_wait_since_ns});
+      if (ingress_[g_s]->has_published_slow) {
+        ++ready_streams;
+        if (ingress_[g_s]->fast_pending) {
+          pending_fast.push_back(
+              FastReq{i, g_s, ingress_[g_s]->fast_t_obs_ns, ingress_[g_s]->fast_wait_since_ns});
+        }
       }
     }
 
@@ -2723,10 +2736,10 @@ void TimeAwareScheduler::fast_disagg_shard_loop(int32_t shard_idx) {
       continue;
     }
 
-    const auto plan = plan_fast_batch(fs, pending_fast, now_ns);
+    const auto plan = plan_fast_batch(fs, pending_fast, now_ns, ready_streams);
     const int64_t cur_exec_ns = fs.runtime_bucket_exec_ns[plan.chosen_bucket];
     const int64_t coalesce_window_ns = std::min<int64_t>(1800000, fast_deadline_ns_ / 12);
-    if (local_n > 1 && plan.take_fast_count < plan.upper_cap &&
+    if (ready_streams > 1 && plan.take_fast_count < plan.upper_cap &&
         (now_ns - pending_fast[0].wait_since_ns) < coalesce_window_ns &&
         cur_exec_ns + 1500000 <= plan.remaining_budget_ns) {
       exec_lk.unlock();
