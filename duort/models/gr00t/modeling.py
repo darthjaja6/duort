@@ -774,34 +774,33 @@ class GR00TFastHead(FlowFastHead):
             if sample_seq_len is not None
             else channel.max_seq_len
         )
-        dummy_obs = torch.randn((B, self.cfg.state_dim), dtype=torch.bfloat16, device=device) * 0.2
-        if sample_hidden is not None:
-            reps = (B + sample_hidden.size(0) - 1) // sample_hidden.size(0)
-            dummy_vl = sample_hidden.repeat(reps, 1, 1)[:B].to(device=device, dtype=torch.bfloat16).contiguous()
-        else:
-            dummy_vl = (
-                torch.randn((B, channel.max_seq_len, channel.feature_dim), dtype=torch.bfloat16, device=device) * 0.5
-            )
         seq_t = torch.full((B,), eff_seq, dtype=torch.int32, device=device)
-        S = dummy_vl.size(1)
-        if eff_seq < S:
-            valid = torch.arange(S, device=device).view(1, S, 1) < seq_t.view(B, 1, 1)
-            dummy_vl = torch.where(valid, dummy_vl, torch.zeros_like(dummy_vl))
         dummy_noise = self.base_noise.expand(B, -1, -1)
-        p_len = min(8, self.chunk_size - 1) if self.rtc_conditioning_supported else 0
-        dummy_pref = torch.zeros((B, p_len, self.action_dim), dtype=torch.bfloat16, device=device)
+        p_len = min(8, max(0, self.chunk_size - 1)) if self.rtc_conditioning_supported else 0
 
-        def _cal_pass() -> torch.Tensor:
+        def _cal_pass() -> None:
+            dummy_obs = torch.randn((B, self.cfg.state_dim), dtype=torch.bfloat16, device=device) * 0.2
+            if sample_hidden is not None:
+                reps = (B + sample_hidden.size(0) - 1) // sample_hidden.size(0)
+                dummy_vl = sample_hidden.repeat(reps, 1, 1)[:B].to(device=device, dtype=torch.bfloat16).contiguous()
+            else:
+                dummy_vl = (
+                    torch.randn((B, channel.max_seq_len, channel.feature_dim), dtype=torch.bfloat16, device=device) * 0.5
+                )
+            S = dummy_vl.size(1)
+            if eff_seq < S:
+                valid = torch.arange(S, device=device).view(1, S, 1) < seq_t.view(B, 1, 1)
+                dummy_vl = torch.where(valid, dummy_vl, torch.zeros_like(dummy_vl))
             st_tok, fut_tok, c_kvs, c_masks = self._prepare_dit_context(
                 dummy_obs, dummy_vl, seq_lens=seq_t
             )
-            return self.integrate_flow(
-                lambda x_t, step: self._dit_step_velocity(
-                    x_t, step, st_tok, fut_tok, c_kvs, c_masks
-                ),
-                dummy_noise,
-                frozen_prefix=dummy_pref,
+            step_fn = lambda x_t, step: self._dit_step_velocity(
+                x_t, step, st_tok, fut_tok, c_kvs, c_masks
             )
+            self.integrate_flow(step_fn, dummy_noise)
+            if p_len > 0:
+                rtc_pref = torch.randn((B, p_len, self.action_dim), dtype=torch.bfloat16, device=device) * 0.3
+                self.integrate_flow(step_fn, dummy_noise, frozen_prefix=rtc_pref)
 
         calibrate_fp8_submodules(self, _cal_pass)
 
@@ -939,6 +938,7 @@ def build_gr00t(
     fast_devices: Sequence[int],
     fast_precision: str = "bf16",
     prompt: Optional[Union[str, Sequence[int], torch.Tensor]] = None,
+    calibration_obs: Optional[torch.Tensor] = None,
     weights: Optional[Mapping[str, torch.Tensor]] = None,
     strict_weights: bool = True,
     **model_kwargs: Any,
@@ -1023,6 +1023,7 @@ def build_gr00t(
         fast_devices=fast_devices,
         fast_precision=fast_precision,
         prompt=prompt,
+        calibration_obs=calibration_obs,
         model_name="GR00T Qwen3",
         ignore_weight_keys=ign_keys,
         ignore_weight_prefixes=ign_prefixes,

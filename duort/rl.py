@@ -29,6 +29,7 @@ from .models.base import (
     ModelRegistry,
     SlowBackbone,
 )
+from .nvtx import nvtx_range
 
 
 @dataclass(frozen=True)
@@ -133,7 +134,8 @@ def run_flow_sde_rollout(
     logprobs: List[torch.Tensor] = []
     for step in range(num_steps):
         x_in = x_t if x_t.dtype == step_dtype else x_t.to(dtype=step_dtype)
-        v_t = step_velocity_fn(x_in, step)
+        with nvtx_range(f"duort.rl.step_{step}"):
+            v_t = step_velocity_fn(x_in, step)
         x_t, lp = flow_sde_euler_step(
             x_t,
             v_t,
@@ -203,6 +205,7 @@ def build_deployment_from_state_dict(
     fast_devices: Optional[Union[int, Sequence[int]]] = None,
     fast_precision: str = "bf16",
     prompt: Optional[Union[str, Sequence[int], torch.Tensor]] = None,
+    calibration_obs: Optional[torch.Tensor] = None,
     strict: bool = True,
     **model_kwargs: Any,
 ) -> DualSystemDeployment:
@@ -225,6 +228,7 @@ def build_deployment_from_state_dict(
         fast_devices=fast_topo,
         fast_precision=fast_precision,
         prompt=prompt,
+        calibration_obs=calibration_obs,
         strict=strict,
         **model_kwargs,
     )
@@ -632,12 +636,13 @@ class DeploymentWeightUpdater:
                 t = next(m.buffers(), None)
             return t.device if t is not None else torch.device("cpu")
 
-        res = self.deployment.load_weights(
-            weights,
-            key_map=key_map,
-            strict=strict,
-            allow_partial=allow_partial,
-        )
+        with nvtx_range("duort.rl.apply_weight_update"):
+            res = self.deployment.load_weights(
+                weights,
+                key_map=key_map,
+                strict=strict,
+                allow_partial=allow_partial,
+            )
         if res.touched_tags:
             self.deployment.calibrate_fp8()
         slow_updated = "slow" in res.touched_tags
@@ -1153,7 +1158,7 @@ class RolloutEngine(DeploymentWeightUpdater):
                 "wait_slow=False with slow_obs cannot be combined with record_pooled_hidden=True; "
                 "critic hidden pooling requires synchronous Slow refreshes"
             )
-        with self._batch_gate.shared():
+        with nvtx_range("duort.rl.rollout_batch"), self._batch_gate.shared():
             return self._rollout_batch_impl(
                 slow_obs=slow_obs,
                 fast_obs=fast_obs,

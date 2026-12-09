@@ -1214,24 +1214,7 @@ class SpiritFastHead(FlowFastHead):
             device.index or 0,
         )
         num_p = math.ceil(channel.max_seq_len / channel.page_size)
-        pt_rows = []
-        for b in range(bsz):
-            if sample_kv is not None:
-                src_b = b % sample_kv[0].size(1)
-                k = sample_kv[0][:, src_b : src_b + 1].to(device=device, dtype=torch.bfloat16).contiguous()
-                v = sample_kv[1][:, src_b : src_b + 1].to(device=device, dtype=torch.bfloat16).contiguous()
-            else:
-                k = (
-                    torch.randn(
-                        (channel.layers, 1, channel.max_seq_len, channel.num_kv_heads, channel.head_dim),
-                        dtype=torch.bfloat16,
-                        device=device,
-                    )
-                    * 0.5
-                )
-                v = torch.randn_like(k)
-            tsc.write_single_stream_kv(b, k, v, 100_000_000, False)
-            pt_rows.append(list(range(b * num_p, (b + 1) * num_p)))
+        pt_rows = [list(range(b * num_p, (b + 1) * num_p)) for b in range(bsz)]
         view = SemanticStateView(
             k_pool=tsc.k_pool,
             v_pool=tsc.v_pool,
@@ -1245,10 +1228,33 @@ class SpiritFastHead(FlowFastHead):
             max_seq_len=channel.max_seq_len,
             mode="kv",
         )
-        dummy_fast = torch.randn((bsz, *self.obs_shape), dtype=torch.bfloat16, device=device)
         p_len = min(8, max(0, self.chunk_size - 1)) if self.rtc_conditioning_supported else 0
-        dummy_pref = torch.zeros((bsz, p_len, self.action_dim), dtype=torch.bfloat16, device=device)
-        calibrate_fp8_submodules(self, lambda: self.forward(dummy_fast, view, dummy_pref))
+
+        def _cal_pass() -> None:
+            for b in range(bsz):
+                if sample_kv is not None:
+                    src_b = b % sample_kv[0].size(1)
+                    k = sample_kv[0][:, src_b : src_b + 1].to(device=device, dtype=torch.bfloat16).contiguous()
+                    v = sample_kv[1][:, src_b : src_b + 1].to(device=device, dtype=torch.bfloat16).contiguous()
+                else:
+                    k = (
+                        torch.randn(
+                            (channel.layers, 1, channel.max_seq_len, channel.num_kv_heads, channel.head_dim),
+                            dtype=torch.bfloat16,
+                            device=device,
+                        )
+                        * 0.5
+                    )
+                    v = torch.randn_like(k)
+                tsc.write_single_stream_kv(b, k, v, 100_000_000, False)
+            dummy_fast = torch.randn((bsz, *self.obs_shape), dtype=torch.bfloat16, device=device)
+            empty_pref = torch.zeros((bsz, 0, self.action_dim), dtype=torch.bfloat16, device=device)
+            self.forward(dummy_fast, view, empty_pref)
+            if p_len > 0:
+                rtc_pref = torch.randn((bsz, p_len, self.action_dim), dtype=torch.bfloat16, device=device) * 0.3
+                self.forward(dummy_fast, view, rtc_pref)
+
+        calibrate_fp8_submodules(self, _cal_pass)
 
 
 def build_spirit(
@@ -1259,6 +1265,7 @@ def build_spirit(
     fast_devices: Sequence[int] = (0,),
     fast_precision: str = "bf16",
     prompt: Optional[Union[str, Sequence[int], torch.Tensor]] = None,
+    calibration_obs: Optional[torch.Tensor] = None,
     weights: Optional[Mapping[str, torch.Tensor]] = None,
     strict_weights: bool = True,
     **model_kwargs: Any,
@@ -1364,6 +1371,7 @@ def build_spirit(
         fast_devices=fast_devices,
         fast_precision=fast_precision,
         prompt="pick up the object" if prompt is None else prompt,
+        calibration_obs=calibration_obs,
         model_name="Spirit-v1.8",
         ignore_weight_keys=tuple(ign_keys),
     )

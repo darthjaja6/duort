@@ -1060,15 +1060,25 @@ class XVLAFastHead(FastHead):
         if self.cfg.fast_precision != "fp8":
             return
         b = 4
-        dummy_obs = torch.randn((b, self.obs_shape[0]), dtype=torch.bfloat16, device=device) * 0.2
-        if sample_hidden is not None:
-            reps = (b + sample_hidden.size(0) - 1) // sample_hidden.size(0)
-            dummy_vl = sample_hidden.repeat(reps, 1, 1)[:b].to(device=device, dtype=torch.bfloat16).contiguous()
-        else:
-            dummy_vl = torch.randn((b, channel.max_seq_len, channel.feature_dim), dtype=torch.bfloat16, device=device) * 0.5
-        p_len = min(8, self.chunk_size - 1) if self.rtc_conditioning_supported else 0
-        dummy_pref = torch.zeros((b, p_len, self.action_dim), dtype=torch.bfloat16, device=device)
-        calibrate_fp8_submodules(self, lambda: self._denoise_actions(dummy_obs, dummy_vl, dummy_pref, state=None))
+        p_len = min(8, max(0, self.chunk_size - 1)) if self.rtc_conditioning_supported else 0
+
+        def _cal_pass() -> None:
+            dummy_obs = torch.randn((b, self.obs_shape[0]), dtype=torch.bfloat16, device=device) * 0.2
+            if sample_hidden is not None:
+                reps = (b + sample_hidden.size(0) - 1) // sample_hidden.size(0)
+                dummy_vl = sample_hidden.repeat(reps, 1, 1)[:b].to(device=device, dtype=torch.bfloat16).contiguous()
+            else:
+                dummy_vl = (
+                    torch.randn((b, channel.max_seq_len, channel.feature_dim), dtype=torch.bfloat16, device=device)
+                    * 0.5
+                )
+            empty_pref = torch.zeros((b, 0, self.action_dim), dtype=torch.bfloat16, device=device)
+            self._denoise_actions(dummy_obs, dummy_vl, empty_pref, state=None)
+            if p_len > 0:
+                rtc_pref = torch.randn((b, p_len, self.action_dim), dtype=torch.bfloat16, device=device) * 0.3
+                self._denoise_actions(dummy_obs, dummy_vl, rtc_pref, state=None)
+
+        calibrate_fp8_submodules(self, _cal_pass)
 
     def _prepare_static_context(self, vl_embs: torch.Tensor, domain_ids: torch.Tensor) -> torch.Tensor:
         b = vl_embs.size(0)
@@ -1188,6 +1198,7 @@ def build_xvla(
     fast_devices: Sequence[int],
     fast_precision: str = "bf16",
     prompt: Optional[Union[str, Sequence[int], torch.Tensor]] = None,
+    calibration_obs: Optional[torch.Tensor] = None,
     weights: Optional[Mapping[str, torch.Tensor]] = None,
     strict_weights: bool = True,
     **model_kwargs: Any,
@@ -1243,6 +1254,7 @@ def build_xvla(
         fast_devices=fast_devices,
         fast_precision=fast_precision,
         prompt=prompt,
+        calibration_obs=calibration_obs,
         model_name="X-VLA Florence-2",
         ignore_weight_keys=ign_keys,
         ignore_weight_prefixes=ign_prefixes,

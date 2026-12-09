@@ -1288,8 +1288,8 @@ class LingBotSparseMoE(nn.Module):
     def finish_calibration(self) -> None:
         if self.use_fp8 and self._calibrating:
             self._calibrating = False
-            su = max(self._obs_up_amax * 1.25 / 448.0, 1e-4)
-            sd = max(self._obs_down_amax * 1.25 / 448.0, 1e-4)
+            su = max(self._obs_up_amax * 1.6 / 448.0, 1e-4)
+            sd = max(self._obs_down_amax * 1.6 / 448.0, 1e-4)
             self.up_act_scale.fill_(su)
             self.inv_up_act_scale.fill_(1.0 / su)
             self.down_act_scale.fill_(sd)
@@ -1644,21 +1644,7 @@ class LingBotFastHead(FlowFastHead):
             True, self.max_q_len, self.max_q_heads, device.index or 0,
         )
         num_p = math.ceil(channel.max_seq_len / channel.page_size)
-        pt_rows = []
-        for b in range(B):
-            if sample_kv is not None:
-                src_b = b % sample_kv[0].size(1)
-                k = sample_kv[0][:, src_b : src_b + 1].to(device=device, dtype=torch.bfloat16).contiguous()
-                v = sample_kv[1][:, src_b : src_b + 1].to(device=device, dtype=torch.bfloat16).contiguous()
-            else:
-                k = torch.randn(
-                    (channel.layers, 1, channel.max_seq_len, channel.num_kv_heads, channel.head_dim),
-                    dtype=torch.bfloat16,
-                    device=device,
-                ) * 0.5
-                v = torch.randn_like(k)
-            tsc.write_single_stream_kv(b, k, v, 100_000_000, False)
-            pt_rows.append(list(range(b * num_p, (b + 1) * num_p)))
+        pt_rows = [list(range(b * num_p, (b + 1) * num_p)) for b in range(B)]
         view = SemanticStateView(
             k_pool=tsc.k_pool,
             v_pool=tsc.v_pool,
@@ -1672,15 +1658,34 @@ class LingBotFastHead(FlowFastHead):
             max_seq_len=channel.max_seq_len,
             mode="kv",
         )
-        dummy_obs = torch.randn((B, self.cfg.max_state_dim), dtype=torch.bfloat16, device=device) * 0.5
-        p_len = min(10, self.chunk_size - 1) if self.rtc_conditioning_supported else 0
-        dummy_pref = torch.zeros((B, p_len, self.action_dim), dtype=torch.bfloat16, device=device)
+        p_len = min(10, max(0, self.chunk_size - 1)) if self.rtc_conditioning_supported else 0
+
+        def _cal_pass() -> None:
+            for b in range(B):
+                if sample_kv is not None:
+                    src_b = b % sample_kv[0].size(1)
+                    k = sample_kv[0][:, src_b : src_b + 1].to(device=device, dtype=torch.bfloat16).contiguous()
+                    v = sample_kv[1][:, src_b : src_b + 1].to(device=device, dtype=torch.bfloat16).contiguous()
+                else:
+                    k = torch.randn(
+                        (channel.layers, 1, channel.max_seq_len, channel.num_kv_heads, channel.head_dim),
+                        dtype=torch.bfloat16,
+                        device=device,
+                    ) * 0.5
+                    v = torch.randn_like(k)
+                tsc.write_single_stream_kv(b, k, v, 100_000_000, False)
+            dummy_obs = torch.randn((B, self.cfg.max_state_dim), dtype=torch.bfloat16, device=device) * 0.5
+            empty_pref = torch.zeros((B, 0, self.action_dim), dtype=torch.bfloat16, device=device)
+            self.forward(dummy_obs, view, empty_pref)
+            if p_len > 0:
+                rtc_pref = torch.randn((B, p_len, self.action_dim), dtype=torch.bfloat16, device=device) * 0.3
+                self.forward(dummy_obs, view, rtc_pref)
 
         moe_mods = [m for m in self.modules() if isinstance(m, LingBotSparseMoE) and m.use_fp8]
         for m in moe_mods:
             m.begin_calibration()
         try:
-            calibrate_fp8_submodules(self, lambda: self.forward(dummy_obs, view, dummy_pref))
+            calibrate_fp8_submodules(self, _cal_pass)
         finally:
             for m in moe_mods:
                 m.finish_calibration()
@@ -1765,6 +1770,7 @@ def build_lingbot(
     fast_devices: Sequence[int],
     fast_precision: str = "bf16",
     prompt: Optional[Union[str, Sequence[int], torch.Tensor]] = None,
+    calibration_obs: Optional[torch.Tensor] = None,
     weights: Optional[Mapping[str, torch.Tensor]] = None,
     strict_weights: bool = True,
     **model_kwargs: Any,
@@ -1840,6 +1846,7 @@ def build_lingbot(
         fast_devices=fast_devices,
         fast_precision=fast_precision,
         prompt=prompt,
+        calibration_obs=calibration_obs,
         model_name="LingBot Qwen3-VL",
         ignore_weight_keys=_OPTIONAL_LM_HEAD_KEYS,
         ignore_weight_prefixes=_AUX_ALIGN_PROJECTOR_PREFIXES,

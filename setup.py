@@ -99,6 +99,9 @@ def _build_cuda_extension(out_so: pathlib.Path) -> None:
     py_inc = sysconfig.get_paths()["include"]
 
     inc_dirs = [str(root / "csrc"), py_inc] + ce.include_paths("cuda")
+    nvcc_inc = pathlib.Path(nvcc_bin).resolve().parent.parent / "include"
+    if nvcc_inc.is_dir() and str(nvcc_inc) not in inc_dirs:
+        inc_dirs.append(str(nvcc_inc))
     inc_flags = [f"-I{p}" for p in inc_dirs]
     defs = [
         f"-D_GLIBCXX_USE_CXX11_ABI={cxx11_abi}",

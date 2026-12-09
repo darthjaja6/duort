@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import copy
 from dataclasses import dataclass, field
 import functools
@@ -16,6 +16,7 @@ from typing import (
     ContextManager,
     Dict,
     Iterable,
+    Iterator,
     List,
     Mapping,
     Optional,
@@ -29,6 +30,8 @@ import weakref
 
 import torch
 import torch.nn as nn
+
+from ..nvtx import nvtx_range
 
 from ..channel import SemanticStateView, SlowCaptureContext, TemporalChannel
 
@@ -81,6 +84,81 @@ def validate_fast_precision(fast_precision: str) -> str:
     return fast_precision
 
 
+def _prompt_cache_atom(val: Any) -> Tuple[bool, Any]:
+    if val is None or isinstance(val, (bool, int, float, str, bytes)):
+        return True, (type(val), val)
+    if isinstance(val, torch.Tensor):
+        if val.is_cuda or val.numel() > 4096:
+            return False, None
+        arr = val.detach().reshape(-1).contiguous().view(torch.uint8).numpy()
+        return True, ("cpu_tensor", val.dtype, tuple(val.shape), arr.tobytes())
+    if isinstance(val, (list, tuple)):
+        if len(val) > 4096:
+            return False, None
+        items: List[Any] = []
+        for x in val:
+            ok, k = _prompt_cache_atom(x)
+            if not ok:
+                return False, None
+            items.append(k)
+        return True, (tuple, tuple(items))
+    if isinstance(val, dict):
+        if len(val) > 256:
+            return False, None
+        if not (all(isinstance(k, str) for k in val) or all(type(k) is int for k in val)):
+            return False, None
+        kv_items: List[Any] = []
+        for dk in sorted(val.keys()):
+            ok, vk = _prompt_cache_atom(val[dk])
+            if not ok:
+                return False, None
+            kv_items.append((dk, vk))
+        return True, (dict, tuple(kv_items))
+    return False, None
+
+
+def _build_bound_prompt_cache_key(
+    sig: inspect.Signature, bound: inspect.BoundArguments
+) -> Tuple[Optional[int], Optional[Any], bool]:
+    params = list(sig.parameters.values())[1:]
+    var_kw_name = next((p.name for p in params if p.kind == inspect.Parameter.VAR_KEYWORD), None)
+    raw_sid: Any = bound.arguments.get("stream_id", None)
+    if var_kw_name is not None and raw_sid is None:
+        raw_sid = bound.arguments.get(var_kw_name, {}).get("stream_id", None)
+    if raw_sid is not None and (not isinstance(raw_sid, int) or isinstance(raw_sid, bool)):
+        return None, None, True
+    sid_opt: Optional[int] = int(raw_sid) if raw_sid is not None else None
+
+    full_bound = sig.bind(*bound.args, **bound.kwargs)
+    full_bound.apply_defaults()
+    force_exec = False
+    parts: List[Any] = []
+    for p in params:
+        if p.name in ("stream_id", "busy_rows"):
+            continue
+        if p.kind == inspect.Parameter.VAR_KEYWORD:
+            raw_kw = dict(full_bound.arguments.get(p.name, {}))
+            if bool(raw_kw.get("reset_episode", False)):
+                force_exec = True
+            extra_d = {
+                k: (False if k == "reset_episode" else v)
+                for k, v in raw_kw.items()
+                if k not in ("stream_id", "busy_rows")
+            }
+            ok, atom = _prompt_cache_atom(extra_d)
+        else:
+            val = full_bound.arguments.get(p.name)
+            if p.name == "reset_episode":
+                if bool(val):
+                    force_exec = True
+                val = False
+            ok, atom = _prompt_cache_atom(val)
+        if not ok:
+            return sid_opt, None, force_exec
+        parts.append((p.name, atom))
+    return sid_opt, tuple(parts), force_exec
+
+
 def _snapshot_prompt_val(val: Any) -> Any:
     if val is _SID_SENTINEL:
         return val
@@ -95,6 +173,58 @@ def _snapshot_prompt_val(val: Any) -> Any:
     return copy.deepcopy(val)
 
 
+def _flush_deferred_prompt_streams() -> None:
+    deferred: Dict[torch.device, Tuple[torch.cuda.Stream, threading.Lock]] = getattr(
+        _PROMPT_TLS, "deferred_streams", {}
+    )
+    if not deferred:
+        return
+    for upd_st, dev_lk in deferred.values():
+        with dev_lk:
+            upd_st.synchronize()
+    deferred.clear()
+    written: Optional[Set[Tuple[int, Optional[int]]]] = getattr(_PROMPT_TLS, "deferred_written_rows", None)
+    if written is not None:
+        written.clear()
+    tensors: Optional[List[torch.Tensor]] = getattr(_PROMPT_TLS, "deferred_tensors", None)
+    if tensors is not None:
+        tensors.clear()
+
+
+@contextmanager
+def _defer_prompt_sync(stage_streams: Sequence[Tuple["SlowBackbone", int]]) -> Iterator[None]:
+    """Acquires target stream locks in canonical order and coalesces ``upd_st.synchronize()`` until exit."""
+    cur_depth = getattr(_PROMPT_TLS, "defer_sync_depth", 0)
+    unique_pairs: Dict[Tuple[int, int], Tuple["SlowBackbone", int]] = {}
+    for stg, sid in stage_streams:
+        cap = len(stg._stream_prompt_meta)
+        if 0 <= sid < cap:
+            unique_pairs[(id(stg), int(sid))] = (stg, int(sid))
+    ordered_locks = [
+        _get_stage_stream_lock(stg, sid)
+        for _, (stg, sid) in sorted(unique_pairs.items(), key=lambda kv: kv[0])
+    ]
+    if cur_depth == 0:
+        _PROMPT_TLS.deferred_streams = {}
+        _PROMPT_TLS.deferred_written_rows = set()
+        _PROMPT_TLS.deferred_tensors = []
+    with ExitStack() as lock_stack:
+        for lk in ordered_locks:
+            lock_stack.enter_context(lk)
+        _PROMPT_TLS.defer_sync_depth = cur_depth + 1
+        try:
+            yield
+        finally:
+            _PROMPT_TLS.defer_sync_depth = cur_depth
+            if cur_depth == 0:
+                try:
+                    _flush_deferred_prompt_streams()
+                finally:
+                    _PROMPT_TLS.deferred_streams = {}
+                    _PROMPT_TLS.deferred_written_rows = set()
+                    _PROMPT_TLS.deferred_tensors = []
+
+
 class SlowBackbone(nn.Module):
     """System-2 backbone base class.
 
@@ -107,6 +237,17 @@ class SlowBackbone(nn.Module):
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
+        orig_set_state = cls.__dict__.get("set_state")
+        if orig_set_state is not None and not getattr(orig_set_state, "_duort_state_tracked", False):
+            @functools.wraps(orig_set_state)
+            def _wrapped_set_state(self: "SlowBackbone", *args: Any, **kw: Any) -> Any:
+                res = orig_set_state(self, *args, **kw)
+                self.invalidate_prompt_cache()
+                return res
+
+            _wrapped_set_state._duort_state_tracked = True  # type: ignore[attr-defined]
+            cls.set_state = _wrapped_set_state  # type: ignore[method-assign]
+
         orig_set_prompt = cls.__dict__.get("set_prompt")
         if orig_set_prompt is None or getattr(orig_set_prompt, "_duort_prompt_tracked", False):
             return
@@ -118,14 +259,47 @@ class SlowBackbone(nn.Module):
         @functools.wraps(orig_set_prompt)
         def _wrapped_set_prompt(self: "SlowBackbone", *args: Any, **kw: Any) -> Any:
             depth = getattr(_PROMPT_TLS, "depth", 0)
-            _PROMPT_TLS.depth = depth + 1
-            try:
-                res = orig_set_prompt(self, *args, **kw)
-            finally:
-                _PROMPT_TLS.depth = depth
-            if depth == 0:
-                self._record_bound_prompt_call(sig, sig.bind(self, *args, **kw))
-            return res
+            if depth > 0:
+                _PROMPT_TLS.depth = depth + 1
+                try:
+                    return orig_set_prompt(self, *args, **kw)
+                finally:
+                    _PROMPT_TLS.depth = depth
+
+            bound = sig.bind(self, *args, **kw)
+            sid_opt, ckey, force_exec = _build_bound_prompt_cache_key(sig, bound)
+            stream_lk: ContextManager[Any] = (
+                _get_stage_stream_lock(self, sid_opt)
+                if (sid_opt is not None and 0 <= sid_opt < len(self._stream_prompt_meta))
+                else nullcontext()
+            )
+            with stream_lk:
+                if (
+                    not force_exec
+                    and sid_opt is not None
+                    and ckey is not None
+                    and 0 <= sid_opt < len(self._stream_active_prompt_keys)
+                    and self._stream_active_prompt_keys[sid_opt] == ckey
+                ):
+                    return None
+                if getattr(_PROMPT_TLS, "defer_sync_depth", 0) > 0:
+                    written: Set[Tuple[int, Optional[int]]] = getattr(_PROMPT_TLS, "deferred_written_rows", set())
+                    if written:
+                        need_flush = (id(self), None) in written
+                        if not need_flush and sid_opt is not None and 0 <= sid_opt < len(self._stream_prompt_meta):
+                            _, cur_row = self._stream_prompt_meta[sid_opt]
+                            need_flush = (id(self), cur_row) in written
+                        elif not need_flush and sid_opt is None:
+                            need_flush = any(st_id == id(self) for st_id, _ in written)
+                        if need_flush:
+                            _flush_deferred_prompt_streams()
+                _PROMPT_TLS.depth = 1
+                try:
+                    res = orig_set_prompt(self, *args, **kw)
+                finally:
+                    _PROMPT_TLS.depth = 0
+                self._record_bound_prompt_call(sig, bound, cache_key=ckey, resolved_stream_id=sid_opt)
+                return res
 
         _wrapped_set_prompt._duort_prompt_tracked = True  # type: ignore[attr-defined]
         cls.set_prompt = _wrapped_set_prompt  # type: ignore[method-assign]
@@ -134,8 +308,23 @@ class SlowBackbone(nn.Module):
         super().__init__()
         self._stream_prompt_meta: List[Tuple[int, int]] = []
         self._stream_prompt_inputs: List[Optional[Tuple[Tuple[Any, ...], Dict[str, Any]]]] = []
+        self._stream_active_prompt_keys: List[Optional[Any]] = []
         self._pending_default_prompt: Optional[Union[str, Sequence[int], torch.Tensor]] = None
         self._checkpoint_dir: Optional[Path] = None
+
+    def invalidate_prompt_cache(self) -> None:
+        cap = len(self._stream_prompt_meta)
+        if cap == 0:
+            self._stream_active_prompt_keys = []
+            return
+        locks = [_get_stage_stream_lock(self, s) for s in range(cap)]
+        for lk in locks:
+            lk.acquire()
+        try:
+            self._stream_active_prompt_keys = [None] * cap
+        finally:
+            for lk in reversed(locks):
+                lk.release()
 
     def _init_prompt_ring(
         self,
@@ -169,6 +358,7 @@ class SlowBackbone(nn.Module):
             self.slot_states = None
         self._stream_prompt_meta = [(int(default_seq_len), 0)]
         self._stream_prompt_inputs = [None]
+        self._stream_active_prompt_keys = [None]
 
     @property
     def accepts_slow_state(self) -> bool:
@@ -191,6 +381,7 @@ class SlowBackbone(nn.Module):
             base_st = self.slot_states[s0_row : s0_row + 1].repeat(extra * PROMPT_SLOTS_PER_STREAM, 1)
             self.register_buffer("slot_states", torch.cat([self.slot_states, base_st], dim=0).contiguous())
         s0_inp = self._stream_prompt_inputs[0] if self._stream_prompt_inputs else None
+        s0_key = self._stream_active_prompt_keys[0] if self._stream_active_prompt_keys else None
         for s in range(cur_cap, num_streams):
             self._stream_prompt_meta.append((s0_seq_len, PROMPT_SLOTS_PER_STREAM * s))
             self._stream_prompt_inputs.append(
@@ -198,15 +389,25 @@ class SlowBackbone(nn.Module):
                 if s0_inp is not None
                 else None
             )
+            self._stream_active_prompt_keys.append(s0_key)
 
-    def _record_bound_prompt_call(self, sig: inspect.Signature, bound: inspect.BoundArguments) -> None:
+    def _record_bound_prompt_call(
+        self,
+        sig: inspect.Signature,
+        bound: inspect.BoundArguments,
+        *,
+        cache_key: Optional[Any] = None,
+        resolved_stream_id: Optional[int] = None,
+    ) -> None:
         cap = len(self._stream_prompt_meta)
         if cap == 0:
             return
-        skip_reset = {"busy_rows", "state"} if self.accepts_slow_state else {"busy_rows"}
+        if len(self._stream_active_prompt_keys) < cap:
+            self._stream_active_prompt_keys.extend([None] * (cap - len(self._stream_active_prompt_keys)))
+        skip_reset = {"busy_rows", "reset_episode", "state"} if self.accepts_slow_state else {"busy_rows", "reset_episode"}
         params = list(sig.parameters.values())[1:]
         var_kw_name = next((p.name for p in params if p.kind == inspect.Parameter.VAR_KEYWORD), None)
-        stream_id: Any = bound.arguments.get("stream_id", None)
+        stream_id: Any = resolved_stream_id if resolved_stream_id is not None else bound.arguments.get("stream_id", None)
         if var_kw_name is not None and stream_id is None:
             stream_id = bound.arguments.get(var_kw_name, {}).get("stream_id", None)
 
@@ -242,6 +443,7 @@ class SlowBackbone(nn.Module):
             if 0 <= s < cap:
                 with _get_stage_stream_lock(self, s):
                     self._stream_prompt_inputs[s] = (snap_args, snap_kw)
+                    self._stream_active_prompt_keys[s] = cache_key
             return
 
         locks = [_get_stage_stream_lock(self, s) for s in range(cap)]
@@ -252,6 +454,7 @@ class SlowBackbone(nn.Module):
             self._stream_prompt_inputs = [
                 (_snapshot_prompt_val(snap_args), _snapshot_prompt_val(snap_kw)) for _ in range(cap)
             ]
+            self._stream_active_prompt_keys = [cache_key] * cap
         finally:
             for lk in reversed(locks):
                 lk.release()
@@ -271,6 +474,7 @@ class SlowBackbone(nn.Module):
         has_recorded = any(x is not None for x in self._stream_prompt_inputs[:cap])
         if not has_recorded and not can_apply_pending:
             return
+        self.invalidate_prompt_cache()
         if can_apply_pending:
             self._pending_default_prompt = None
             if not has_recorded:
@@ -279,24 +483,25 @@ class SlowBackbone(nn.Module):
         if cap > 1 and not getattr(self, "_set_prompt_accepts_stream_id", True):
             raise TypeError(f"{type(self).__name__}.set_prompt must accept 'stream_id' when num_streams > 1")
         depth = getattr(_PROMPT_TLS, "depth", 0)
-        for s in range(cap):
-            with _get_stage_stream_lock(self, s):
-                entry = self._stream_prompt_inputs[s] if s < len(self._stream_prompt_inputs) else None
-                if entry is not None:
-                    _PROMPT_TLS.depth = depth + 1
-                    try:
-                        snap_args, snap_kw = entry
-                        call_args = tuple(s if x is _SID_SENTINEL else x for x in snap_args)
-                        call_kw = {k: (s if v is _SID_SENTINEL else v) for k, v in snap_kw.items()}
-                        self.set_prompt(*call_args, **call_kw)
-                    finally:
-                        _PROMPT_TLS.depth = depth
-                elif can_apply_pending:
-                    assert pend is not None
-                    if getattr(self, "_set_prompt_accepts_stream_id", False):
-                        self.set_prompt(pend, stream_id=s)
-                    else:
-                        self.set_prompt(pend)
+        with _defer_prompt_sync([(self, s) for s in range(cap)]):
+            for s in range(cap):
+                with _get_stage_stream_lock(self, s):
+                    entry = self._stream_prompt_inputs[s] if s < len(self._stream_prompt_inputs) else None
+                    if entry is not None:
+                        _PROMPT_TLS.depth = depth + 1
+                        try:
+                            snap_args, snap_kw = entry
+                            call_args = tuple(s if x is _SID_SENTINEL else x for x in snap_args)
+                            call_kw = {k: (s if v is _SID_SENTINEL else v) for k, v in snap_kw.items()}
+                            self.set_prompt(*call_args, **call_kw)
+                        finally:
+                            _PROMPT_TLS.depth = depth
+                    elif can_apply_pending:
+                        assert pend is not None
+                        if getattr(self, "_set_prompt_accepts_stream_id", False):
+                            self.set_prompt(pend, stream_id=s)
+                        else:
+                            self.set_prompt(pend)
 
     def get_stream_prompt_meta(self, stream_id: int = 0) -> Tuple[int, int]:
         cap = len(self._stream_prompt_meta)
@@ -329,8 +534,13 @@ class SlowBackbone(nn.Module):
             with dev_lk:
                 if caller_st is not None:
                     upd_st.wait_stream(caller_st)
-                if state_st is not None and state_st != caller_st:
-                    upd_st.wait_stream(state_st)
+                    if caller_st != upd_st:
+                        emb.record_stream(upd_st)
+                if state is not None and state_st is not None:
+                    if state_st != caller_st:
+                        upd_st.wait_stream(state_st)
+                    if state_st != upd_st:
+                        state.record_stream(upd_st)
                 with torch.cuda.device(dev), torch.cuda.stream(upd_st):
                     emb_dev = emb.to(device=dev, dtype=torch.bfloat16, non_blocking=True)
                     if row is None:
@@ -348,7 +558,15 @@ class SlowBackbone(nn.Module):
                                 self.slot_states[row].copy_(st_dev, non_blocking=True)
                             elif prev_row is not None and prev_row != row:
                                 self.slot_states[row].copy_(self.slot_states[prev_row], non_blocking=True)
-                upd_st.synchronize()
+                if getattr(_PROMPT_TLS, "defer_sync_depth", 0) > 0:
+                    _PROMPT_TLS.deferred_streams[dev] = (upd_st, dev_lk)
+                    _PROMPT_TLS.deferred_written_rows.add((id(self), row))
+                    if not emb.is_cuda:
+                        _PROMPT_TLS.deferred_tensors.append(emb)
+                    if state is not None and not state.is_cuda:
+                        _PROMPT_TLS.deferred_tensors.append(state)
+                else:
+                    upd_st.synchronize()
         else:
             emb_dev = emb.to(device=dev, dtype=torch.bfloat16)
             if row is None:
@@ -449,6 +667,7 @@ class SlowBackbone(nn.Module):
             else None
             for inp in src._stream_prompt_inputs
         ]
+        self._stream_active_prompt_keys = list(src._stream_active_prompt_keys)
         self._pending_default_prompt = _snapshot_prompt_val(src._pending_default_prompt)
 
     def forward(self, obs: torch.Tensor, ctx: SlowCaptureContext) -> object:
@@ -565,7 +784,8 @@ class FlowFastHead(FastHead):
         act_d = int(self.action_dim)
 
         for step in range(num_steps):
-            v_t = step_fn(x_t, step).to(step_dt)
+            with nvtx_range(f"duort.fast.step_{step}"):
+                v_t = step_fn(x_t, step).to(step_dt)
             x_t = x_t + dt * v_t
             if pref_f32 is not None:
                 if self.flow_noise_at_one:
@@ -598,7 +818,8 @@ class FlowFastHead(FastHead):
             raise ValueError(
                 f"{type(self).__name__} expects fast_obs of shape {exp_shape}, got {tuple(fast_obs.shape)}"
             )
-        step_fn = self.prepare_flow_velocity(fast_obs, state)
+        with nvtx_range("duort.fast.prepare_velocity"):
+            step_fn = self.prepare_flow_velocity(fast_obs, state)
         noise = fast_obs if self.fast_obs_is_noise else self.default_flow_noise(fast_obs.size(0), fast_obs.device)
         return self.integrate_flow(step_fn, noise, state, frozen_prefix=frozen_prefix)
 
@@ -701,6 +922,7 @@ class DualSystemDeployment:
     ignore_weight_keys: Tuple[str, ...] = ()
     ignore_weight_prefixes: Tuple[str, ...] = ()
     _weight_map: Optional["DeploymentWeightMap"] = field(default=None, init=False, repr=False)
+    _calibration_obs: Optional[torch.Tensor] = field(default=None, init=False, repr=False)
 
     def weight_map(self) -> "DeploymentWeightMap":
         if self._weight_map is None:
@@ -736,16 +958,20 @@ class DualSystemDeployment:
         source_label: str = "in-memory state_dict",
     ) -> "WeightLoadResult":
         """Streams ``(key, tensor)`` pairs in-place into bound Slow stages and Fast shards."""
-        return self.weight_map().load(
-            weights,
-            key_map=key_map,
-            strict_unexpected=strict,
-            require_complete=not allow_partial,
-            source_label=source_label,
-        )
+        with nvtx_range("duort.deployment.load_weights"):
+            return self.weight_map().load(
+                weights,
+                key_map=key_map,
+                strict_unexpected=strict,
+                require_complete=not allow_partial,
+                source_label=source_label,
+            )
 
-    def calibrate_fp8(self) -> None:
+    def calibrate_fp8(self, slow_obs: Optional[torch.Tensor] = None) -> None:
         """Recalibrates static FP8 activation scales in-place across Fast shards when FP8 modules are present."""
+        if slow_obs is not None:
+            self._calibration_obs = slow_obs.detach().cpu()
+        eff_slow_obs = slow_obs if slow_obs is not None else self._calibration_obs
         if not self.fast_shards or not self.slow_replicas or not self.slow_replicas[0]:
             return
         has_fp8 = any(
@@ -768,7 +994,10 @@ class DualSystemDeployment:
                 else self.channel.max_seq_len
             )
             sample_kv, sample_hidden = capture_slow_calibration_sample(
-                self.slow_replicas[0], self.channel, self.slow_obs_shape
+                self.slow_replicas[0],
+                self.channel,
+                self.slow_obs_shape,
+                calibration_obs=eff_slow_obs,
             )
             for head in self.fast_shards:
                 t = next(head.parameters(), None)
@@ -784,17 +1013,18 @@ class DualSystemDeployment:
                     sample_seq_len=cal_seq_len,
                 )
 
-        saved_forwards: List[Tuple[nn.Module, Any]] = []
-        for head in self.fast_shards:
-            if getattr(head, "_duort_compiled", False):
-                for m in head.modules():
-                    if "forward" in m.__dict__:
-                        saved_forwards.append((m, m.__dict__.pop("forward")))
-        try:
-            _run_eager_calibration()
-        finally:
-            for m, fn in saved_forwards:
-                m.__dict__["forward"] = fn
+        with nvtx_range("duort.deployment.calibrate_fp8"):
+            saved_forwards: List[Tuple[nn.Module, Any]] = []
+            for head in self.fast_shards:
+                if getattr(head, "_duort_compiled", False):
+                    for m in head.modules():
+                        if "forward" in m.__dict__:
+                            saved_forwards.append((m, m.__dict__.pop("forward")))
+            try:
+                _run_eager_calibration()
+            finally:
+                for m, fn in saved_forwards:
+                    m.__dict__["forward"] = fn
 
 
 BuilderFn = Callable[..., DualSystemDeployment]
@@ -856,6 +1086,8 @@ def _calibrate_fast_shard_fp8(
     sample_hidden: Optional[torch.Tensor] = None,
     sample_seq_len: Optional[int] = None,
 ) -> None:
+    from .layers import deterministic_calibration_rng
+
     params = inspect.signature(head.calibrate_fp8).parameters
     kw: Dict[str, Any] = {}
     if "sample_kv" in params:
@@ -864,7 +1096,9 @@ def _calibrate_fast_shard_fp8(
         kw["sample_hidden"] = sample_hidden
     if "sample_seq_len" in params:
         kw["sample_seq_len"] = sample_seq_len
-    with (torch.cuda.device(device) if device.type == "cuda" else nullcontext()):
+    with (torch.cuda.device(device) if device.type == "cuda" else nullcontext()), deterministic_calibration_rng(
+        (device,)
+    ):
         head.calibrate_fp8(channel, device, **kw)  # type: ignore[call-arg]
 
 
@@ -876,6 +1110,7 @@ def _finalize_deployment(
     strict_weights: bool = True,
     fast_precision: str = "bf16",
     prompt: Optional[Union[str, Sequence[int], torch.Tensor]] = None,
+    calibration_obs: Optional[torch.Tensor] = None,
 ) -> DualSystemDeployment:
     from .hub import SafetensorLoader
 
@@ -917,8 +1152,11 @@ def _finalize_deployment(
         else:
             stg0._pending_default_prompt = init_prompt
 
+    if calibration_obs is not None:
+        dep._calibration_obs = calibration_obs.detach().cpu()
+
     if fast_precision == "fp8" and (weights_loaded or weights is None):
-        dep.calibrate_fp8()
+        dep.calibrate_fp8(slow_obs=calibration_obs)
 
     return dep
 
@@ -935,6 +1173,7 @@ def build_dual_system(
     fast_devices: Sequence[int] = (0,),
     fast_precision: str = "bf16",
     prompt: Optional[Union[str, Sequence[int], torch.Tensor]] = None,
+    calibration_obs: Optional[torch.Tensor] = None,
     model_name: str = "model",
     ignore_weight_keys: Sequence[str] = (),
     ignore_weight_prefixes: Sequence[str] = (),
@@ -1009,6 +1248,7 @@ def build_dual_system(
         strict_weights=strict_weights,
         fast_precision=fast_precision,
         prompt=prompt,
+        calibration_obs=calibration_obs,
     )
 
 
@@ -1053,7 +1293,9 @@ def deploy_modules(
                 if p.is_floating_point() and p.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
                     p.data = p.data.to(dtype=torch.bfloat16)
         shard.eval()
-        with torch.cuda.device(f_dev):
+        from .layers import deterministic_calibration_rng
+
+        with torch.cuda.device(f_dev), deterministic_calibration_rng((f_dev,)):
             shard.calibrate_fp8(ch, f_dev)
         fast_shards.append(shard)
 
@@ -1301,6 +1543,7 @@ class ModelRegistry:
         fast_devices: Sequence[int],
         fast_precision: str = "bf16",
         prompt: Optional[Union[str, Sequence[int], torch.Tensor]] = None,
+        calibration_obs: Optional[torch.Tensor] = None,
         **model_kwargs: Any,
     ) -> DualSystemDeployment:
         validate_fast_precision(fast_precision)
@@ -1309,6 +1552,15 @@ class ModelRegistry:
 
         config, ckpt_dir = resolve_checkpoint(model_id_or_path)
         builder = cls.resolve(config, ckpt_dir)
+        params = inspect.signature(builder).parameters
+        accepts_cal = "calibration_obs" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        call_kw = dict(model_kwargs)
+        if calibration_obs is not None:
+            if not accepts_cal:
+                raise TypeError(f"Registered builder {builder!r} does not accept 'calibration_obs'")
+            call_kw["calibration_obs"] = calibration_obs
         return builder(
             config,
             ckpt_dir,
@@ -1316,7 +1568,7 @@ class ModelRegistry:
             fast_devices=fast_devices,
             fast_precision=fast_precision,
             prompt=prompt,
-            **model_kwargs,
+            **call_kw,
         )
 
     @classmethod
@@ -1330,6 +1582,7 @@ class ModelRegistry:
         fast_devices: Sequence[int],
         fast_precision: str = "bf16",
         prompt: Optional[Union[str, Sequence[int], torch.Tensor]] = None,
+        calibration_obs: Optional[torch.Tensor] = None,
         strict: bool = True,
         **model_kwargs: Any,
     ) -> DualSystemDeployment:
@@ -1340,7 +1593,15 @@ class ModelRegistry:
         if "type" in resolved_cfg:
             resolved_cfg["type"] = model_type
         params = inspect.signature(builder).parameters
+        accepts_cal = "calibration_obs" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
         if "weights" in params:
+            call_kw = dict(model_kwargs)
+            if calibration_obs is not None:
+                if not accepts_cal:
+                    raise TypeError(f"Registered builder for {model_type!r} does not accept 'calibration_obs'")
+                call_kw["calibration_obs"] = calibration_obs
             return builder(
                 dict(resolved_cfg),
                 None,
@@ -1350,7 +1611,7 @@ class ModelRegistry:
                 prompt=prompt,
                 weights=state_dict,
                 strict_weights=strict,
-                **model_kwargs,
+                **call_kw,
             )
         dep = builder(
             dict(resolved_cfg),
@@ -1367,4 +1628,5 @@ class ModelRegistry:
             strict_weights=strict,
             fast_precision=fast_precision,
             prompt=prompt,
+            calibration_obs=calibration_obs,
         )

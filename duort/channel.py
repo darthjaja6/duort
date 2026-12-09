@@ -8,6 +8,8 @@ import weakref
 import torch
 import torch.nn as nn
 
+from .nvtx import nvtx_range
+
 
 _ACTIVE_ENGINES: "weakref.WeakSet[Engine]" = weakref.WeakSet()
 
@@ -1060,6 +1062,10 @@ class Engine:
         return stages
 
     def compile_and_calibrate(self) -> Dict[str, object]:
+        with nvtx_range("duort.engine.compile_and_calibrate"):
+            return self._compile_and_calibrate_impl()
+
+    def _compile_and_calibrate_impl(self) -> Dict[str, object]:
         self.stop()
         _duort_C = _load_ext()
 
@@ -1834,26 +1840,25 @@ class Engine:
                     "embed integer token IDs before pushing"
                 )
 
+        all_sids = list(range(self.num_streams))
         deadline = time.monotonic() + float(timeout_s)
-        while not sched.all_streams_slow_settled():
-            if time.monotonic() >= deadline:
-                raise TimeoutError(
-                    f"Timed out after {timeout_s:.1f}s waiting for Slow stage to publish across all streams "
-                    "(ensure push_slow / push_slow_batch was called for all streams)"
-                )
-            time.sleep(0.001)
+        rem_slow = max(0.0, deadline - time.monotonic())
+        if not sched.wait_slow_settled(all_sids, 0, rem_slow):
+            raise TimeoutError(
+                f"Timed out after {timeout_s:.1f}s waiting for Slow stage to publish across all streams "
+                "(ensure push_slow / push_slow_batch was called for all streams)"
+            )
 
         if fast_obs is not None and self.num_streams == 1 and fast_obs.shape == self.fast_obs_shape:
             t_fast_ns = self.push_fast(fast_obs)
         else:
             t_fast_ns = self.push_fast_batch(fast_obs)
 
-        while not sched.all_streams_fast_committed_since(t_fast_ns):
-            if time.monotonic() >= deadline:
-                raise TimeoutError(
-                    f"Timed out after {timeout_s:.1f}s waiting for Fast stage to commit across all streams"
-                )
-            time.sleep(0.001)
+        rem_fast = max(0.0, deadline - time.monotonic())
+        if not sched.wait_fast_committed(all_sids, t_fast_ns, rem_fast):
+            raise TimeoutError(
+                f"Timed out after {timeout_s:.1f}s waiting for Fast stage to commit across all streams"
+            )
 
         splice_ns = int(sched.max_staged_splice_ns())
         if splice_ns > 0:
@@ -1900,7 +1905,11 @@ class Engine:
 
     def set_prompt(self, prompt: Union[str, Sequence[int], torch.Tensor], **kwargs: object) -> None:
         """Updates the prompt buffer on Slow replicas using lock-free 4-slot isolation."""
-        from .models.base import SlowBackbone
+        with nvtx_range("duort.engine.set_prompt"):
+            self._set_prompt_impl(prompt, **kwargs)
+
+    def _set_prompt_impl(self, prompt: Union[str, Sequence[int], torch.Tensor], **kwargs: object) -> None:
+        from .models.base import SlowBackbone, _defer_prompt_sync
 
         all_stg0s = self._all_slow_stage0s()
         if not all_stg0s or not all(isinstance(stg, SlowBackbone) for stg in all_stg0s):
@@ -1928,10 +1937,13 @@ class Engine:
                 )
                 stg0.set_prompt(prompt, stream_id=s_id, busy_rows=(busy[0], busy[1]), **call_kw)
         elif self.scheduler is not None:
+            pairs = []
             for s in range(self.num_streams):
                 stg0 = self._slow_stage0_for_stream(s)
                 assert stg0 is not None
-                with stg0.stream_prompt_lock(s):
+                pairs.append((stg0, s))
+            with _defer_prompt_sync(pairs):
+                for stg0, s in pairs:
                     busy = tuple(int(x) for x in self.scheduler.busy_slow_prompt_rows(s))
                     stg0.set_prompt(prompt, stream_id=s, busy_rows=(busy[0], busy[1]), **call_kw)
         else:
@@ -2172,6 +2184,26 @@ class Engine:
         On a stream's first call (or when ``wait_slow=True``), waits for ``slow_obs`` to publish; on subsequent
         calls, refreshes ``slow_obs`` asynchronously at up to ``slow_rate_hz`` while returning the Fast chunk.
         """
+        with nvtx_range("duort.engine.infer_chunk"):
+            return self._infer_chunk_impl(
+                slow_obs,
+                fast_obs,
+                stream_id=stream_id,
+                wait_slow=wait_slow,
+                cpu=cpu,
+                timeout_s=timeout_s,
+            )
+
+    def _infer_chunk_impl(
+        self,
+        slow_obs: Optional[torch.Tensor] = None,
+        fast_obs: Optional[torch.Tensor] = None,
+        *,
+        stream_id: int = 0,
+        wait_slow: bool = False,
+        cpu: bool = True,
+        timeout_s: float = 10.0,
+    ) -> torch.Tensor:
         sched = self._require_compiled()
         if not self._running:
             raise RuntimeError("Engine must be started before calling infer_chunk()")
@@ -2184,13 +2216,31 @@ class Engine:
         has_slow = bool(sched.stream_has_slow(stream_id))
         if slow_obs is not None:
             if not has_slow or wait_slow:
-                t_slow_ns = self.push_slow(slow_obs, stream_id=stream_id)
-                while not sched.stream_slow_settled_since(stream_id, t_slow_ns):
-                    if time.monotonic() >= deadline:
+                stg0 = self._slow_stage0_for_stream(stream_id)
+                if not sched.is_disaggregated() and self.active_slow_devices:
+                    t_slow_ns = sched.now_ns()
+                    r = stream_id % len(self.active_slow_devices)
+                    obs_1 = _to_bf16_obs(
+                        slow_obs, "push_slow", device=f"cuda:{self.active_slow_devices[r][0]}"
+                    ).unsqueeze(0)
+                    if stg0 is not None:
+                        with stg0.stream_prompt_lock(stream_id):
+                            meta_seq, meta_slot = stg0.get_stream_prompt_meta(stream_id)
+                            sched.execute_slow_batch_sync(
+                                r, [stream_id], t_slow_ns, obs_1, [meta_seq], [meta_slot]
+                            )
+                    else:
+                        meta_seq, meta_slot = self._resolve_stream_prompt_meta(stream_id)
+                        sched.execute_slow_batch_sync(
+                            r, [stream_id], t_slow_ns, obs_1, [meta_seq], [meta_slot]
+                        )
+                else:
+                    t_slow_ns = self.push_slow(slow_obs, stream_id=stream_id)
+                    rem_s = max(0.0, deadline - time.monotonic())
+                    if not sched.wait_slow_settled([stream_id], t_slow_ns, rem_s):
                         raise TimeoutError(
                             f"Timed out after {timeout_s:.1f}s waiting for Slow publish on stream {stream_id}"
                         )
-                    time.sleep(0.0005)
             elif self.should_refresh_slow(stream_id):
                 self.push_slow(slow_obs, stream_id=stream_id)
         elif not has_slow or wait_slow:
@@ -2198,13 +2248,18 @@ class Engine:
                 f"Stream {stream_id} requires slow_obs on its first call or when wait_slow=True"
             )
 
-        t_fast_ns = self.push_fast(fast_obs, stream_id=stream_id)
-        while not sched.stream_fast_committed_since(stream_id, t_fast_ns):
-            if time.monotonic() >= deadline:
-                raise TimeoutError(
-                    f"Timed out after {timeout_s:.1f}s waiting for Fast chunk on stream {stream_id}"
+        t_fast_ns = sched.now_ns()
+        f = stream_id % len(self.active_fast_devices)
+        f_dev = self.active_fast_devices[f]
+        if fast_obs is None:
+            if not self._fast_spec.fast_obs_is_noise:  # type: ignore[union-attr]
+                raise ValueError(
+                    "fast_obs is required for this model because its Fast stage consumes state rather than flow noise"
                 )
-            time.sleep(0.0005)
+            f_obs_1 = torch.randn((1, *self.fast_obs_shape), dtype=torch.bfloat16, device=f"cuda:{f_dev}")
+        else:
+            f_obs_1 = _to_bf16_obs(fast_obs, "push_fast", device=f"cuda:{f_dev}").unsqueeze(0)
+        sched.execute_fast_batch_sync(f, [stream_id], t_fast_ns, f_obs_1)
 
         return sched.read_stream_chunk(stream_id, cpu)
 
@@ -2305,26 +2360,109 @@ class Engine:
                 else [i for i, sid in enumerate(sids) if self.should_refresh_slow(sid)]
             )
             if prompts is not None:
-                for i in push_indices:
-                    kw: Dict[str, Any] = {"stream_id": sids[i]}
-                    if states is not None:
-                        kw["state"] = states[i]
-                    self.set_prompt(prompts[i], **kw)
+                from .models.base import _defer_prompt_sync
+
+                ordered_indices = sorted(push_indices, key=sids.__getitem__)
+                lock_pairs = []
+                for i in ordered_indices:
+                    stg0 = self._slow_stage0_for_stream(sids[i])
+                    if stg0 is not None:
+                        lock_pairs.append((stg0, sids[i]))
+                with _defer_prompt_sync(lock_pairs):
+                    for i in ordered_indices:
+                        kw: Dict[str, Any] = {"stream_id": sids[i]}
+                        if states is not None:
+                            kw["state"] = states[i]
+                        self.set_prompt(prompts[i], **kw)
             if push_indices:
                 t_slow_ns = sched.now_ns()
-                for r, pipe in enumerate(self.active_slow_devices):
-                    r_pairs = [(i, sids[i]) for i in push_indices if (sids[i] % R) == r]
-                    if not r_pairs:
-                        continue
-                    r_idx = [p[0] for p in r_pairs]
-                    r_sids = [p[1] for p in r_pairs]
-                    shard_obs = _to_bf16_obs(slow_obs[r_idx], "slow_obs", device=f"cuda:{pipe[0]}")
-                    stg0 = self._slow_stage0_for_stream(r_sids[0])
-                    if stg0 is not None:
-                        with ExitStack() as stack:
-                            for sid in sorted(r_sids):
-                                stack.enter_context(stg0.stream_prompt_lock(sid))
-                            metas = [stg0.get_stream_prompt_meta(sid) for sid in r_sids]
+                if must_wait and not sched.is_disaggregated():
+                    rep_jobs: List[Tuple[int, List[int], torch.Tensor, torch.cuda.Stream]] = []
+                    for r, pipe in enumerate(self.active_slow_devices):
+                        r_pairs = [(i, sids[i]) for i in push_indices if (sids[i] % R) == r]
+                        if not r_pairs:
+                            continue
+                        r_idx = [p[0] for p in r_pairs]
+                        r_sids = [p[1] for p in r_pairs]
+                        r_dev = torch.device(f"cuda:{pipe[0]}")
+                        shard_obs = _to_bf16_obs(slow_obs[r_idx], "slow_obs", device=r_dev)
+                        rep_jobs.append((r, r_sids, shard_obs, torch.cuda.current_stream(r_dev)))
+
+                    def _exec_replica_sync(
+                        job: Tuple[int, List[int], torch.Tensor, torch.cuda.Stream]
+                    ) -> None:
+                        r, r_sids, shard_obs, caller_st = job
+                        stg0 = self._slow_stage0_for_stream(r_sids[0])
+                        with torch.cuda.device(caller_st.device), torch.cuda.stream(caller_st):
+                            if stg0 is not None:
+                                with ExitStack() as stack:
+                                    for sid in sorted(r_sids):
+                                        stack.enter_context(stg0.stream_prompt_lock(sid))
+                                    metas = [stg0.get_stream_prompt_meta(sid) for sid in r_sids]
+                                    sched.execute_slow_batch_sync(
+                                        r,
+                                        r_sids,
+                                        t_slow_ns,
+                                        shard_obs,
+                                        [m[0] for m in metas],
+                                        [m[1] for m in metas],
+                                    )
+                            else:
+                                metas = [self._resolve_stream_prompt_meta(sid) for sid in r_sids]
+                                sched.execute_slow_batch_sync(
+                                    r,
+                                    r_sids,
+                                    t_slow_ns,
+                                    shard_obs,
+                                    [m[0] for m in metas],
+                                    [m[1] for m in metas],
+                                )
+
+                    if len(rep_jobs) == 1:
+                        _exec_replica_sync(rep_jobs[0])
+                    elif len(rep_jobs) > 1:
+                        errs: List[BaseException] = []
+                        err_lk = threading.Lock()
+
+                        def _run_rep(
+                            job: Tuple[int, List[int], torch.Tensor, torch.cuda.Stream]
+                        ) -> None:
+                            try:
+                                _exec_replica_sync(job)
+                            except BaseException as exc:
+                                with err_lk:
+                                    errs.append(exc)
+
+                        threads = [threading.Thread(target=_run_rep, args=(j,)) for j in rep_jobs]
+                        for th in threads:
+                            th.start()
+                        for th in threads:
+                            th.join()
+                        if errs:
+                            raise errs[0]
+                else:
+                    for r, pipe in enumerate(self.active_slow_devices):
+                        r_pairs = [(i, sids[i]) for i in push_indices if (sids[i] % R) == r]
+                        if not r_pairs:
+                            continue
+                        r_idx = [p[0] for p in r_pairs]
+                        r_sids = [p[1] for p in r_pairs]
+                        shard_obs = _to_bf16_obs(slow_obs[r_idx], "slow_obs", device=f"cuda:{pipe[0]}")
+                        stg0 = self._slow_stage0_for_stream(r_sids[0])
+                        if stg0 is not None:
+                            with ExitStack() as stack:
+                                for sid in sorted(r_sids):
+                                    stack.enter_context(stg0.stream_prompt_lock(sid))
+                                metas = [stg0.get_stream_prompt_meta(sid) for sid in r_sids]
+                                sched.submit_slow_obs_batch(
+                                    r_sids,
+                                    t_slow_ns,
+                                    shard_obs,
+                                    [m[0] for m in metas],
+                                    [m[1] for m in metas],
+                                )
+                        else:
+                            metas = [self._resolve_stream_prompt_meta(sid) for sid in r_sids]
                             sched.submit_slow_obs_batch(
                                 r_sids,
                                 t_slow_ns,
@@ -2332,23 +2470,12 @@ class Engine:
                                 [m[0] for m in metas],
                                 [m[1] for m in metas],
                             )
-                    else:
-                        metas = [self._resolve_stream_prompt_meta(sid) for sid in r_sids]
-                        sched.submit_slow_obs_batch(
-                            r_sids,
-                            t_slow_ns,
-                            shard_obs,
-                            [m[0] for m in metas],
-                            [m[1] for m in metas],
-                        )
-                if must_wait:
-                    for sid in sids:
-                        while not sched.stream_slow_settled_since(sid, t_slow_ns):
-                            if time.monotonic() >= deadline:
-                                raise TimeoutError(
-                                    f"Timed out after {timeout_s:.1f}s waiting for Slow publish on stream {sid}"
-                                )
-                            time.sleep(0.0005)
+                    if must_wait:
+                        rem_s = max(0.0, deadline - time.monotonic())
+                        if not sched.wait_slow_settled(sids, t_slow_ns, rem_s):
+                            raise TimeoutError(
+                                f"Timed out after {timeout_s:.1f}s waiting for Slow publish across streams {sids}"
+                            )
         elif missing_slow or wait_slow:
             raise RuntimeError(
                 "slow_obs is required when wait_slow=True or when target streams have no published Slow state"
@@ -2372,6 +2499,30 @@ class Engine:
         ``states``) is sampled asynchronously only for streams due under ``should_refresh_slow()``; pass
         ``wait_slow=True`` (or call ``set_prompt()`` + ``push_slow()``) to force an immediate Slow update.
         """
+        with nvtx_range("duort.engine.infer_batch"):
+            return self._infer_batch_impl(
+                slow_obs,
+                fast_obs,
+                prompts=prompts,
+                states=states,
+                stream_ids=stream_ids,
+                wait_slow=wait_slow,
+                cpu=cpu,
+                timeout_s=timeout_s,
+            )
+
+    def _infer_batch_impl(
+        self,
+        slow_obs: Optional[torch.Tensor] = None,
+        fast_obs: Optional[torch.Tensor] = None,
+        *,
+        prompts: Optional[Sequence[Union[str, Sequence[int], torch.Tensor]]] = None,
+        states: Optional[Union[Sequence[Any], torch.Tensor]] = None,
+        stream_ids: Optional[Sequence[int]] = None,
+        wait_slow: bool = True,
+        cpu: bool = True,
+        timeout_s: float = 10.0,
+    ) -> torch.Tensor:
         sched = self._require_compiled()
         assert self._fast_spec is not None
         if not self._running:
@@ -2416,27 +2567,44 @@ class Engine:
 
         t_fast_ns = sched.now_ns()
         F = len(self.active_fast_devices)
+        fast_jobs: List[Tuple[int, List[int], torch.Tensor, torch.cuda.Stream]] = []
         for f, f_dev in enumerate(self.active_fast_devices):
             f_pairs = [(i, sids[i]) for i in range(B) if (sids[i] % F) == f]
             if not f_pairs:
                 continue
             f_idx = [p[0] for p in f_pairs]
             f_sids = [p[1] for p in f_pairs]
+            f_device = torch.device(f"cuda:{f_dev}")
             if fast_obs is None:
                 shard_obs = torch.randn(
-                    (len(f_sids), *self.fast_obs_shape), dtype=torch.bfloat16, device=f"cuda:{f_dev}"
+                    (len(f_sids), *self.fast_obs_shape), dtype=torch.bfloat16, device=f_device
                 )
             else:
-                shard_obs = _to_bf16_obs(fast_obs[f_idx], "fast_obs", device=f"cuda:{f_dev}")
-            sched.submit_fast_obs_batch(f_sids, t_fast_ns, shard_obs)
+                shard_obs = _to_bf16_obs(fast_obs[f_idx], "fast_obs", device=f_device)
+            fast_jobs.append((f, f_sids, shard_obs, torch.cuda.current_stream(f_device)))
 
-        for sid in sids:
-            while not sched.stream_fast_committed_since(sid, t_fast_ns):
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(
-                        f"Timed out after {timeout_s:.1f}s waiting for Fast chunk on stream {sid}"
-                    )
-                time.sleep(0.0005)
+        if len(fast_jobs) == 1:
+            f, f_sids, shard_obs, _fcst = fast_jobs[0]
+            sched.execute_fast_batch_sync(f, f_sids, t_fast_ns, shard_obs)
+        elif len(fast_jobs) > 1:
+            errs_f: List[BaseException] = []
+            err_f_lk = threading.Lock()
+
+            def _run_fast_shard(job: Tuple[int, List[int], torch.Tensor, torch.cuda.Stream]) -> None:
+                try:
+                    with torch.cuda.device(job[3].device), torch.cuda.stream(job[3]):
+                        sched.execute_fast_batch_sync(job[0], job[1], t_fast_ns, job[2])
+                except BaseException as exc:
+                    with err_f_lk:
+                        errs_f.append(exc)
+
+            threads_f = [threading.Thread(target=_run_fast_shard, args=(j,)) for j in fast_jobs]
+            for th in threads_f:
+                th.start()
+            for th in threads_f:
+                th.join()
+            if errs_f:
+                raise errs_f[0]
 
         chunks = [sched.read_stream_chunk(sid, cpu) for sid in sids]
         if not cpu and len(self.active_fast_devices) > 1:
