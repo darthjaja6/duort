@@ -421,7 +421,8 @@ class TimeAwareScheduler {
     int32_t chosen_bucket{1};
   };
 
-  FastBatchPlan plan_fast_batch(FastShard& fs, std::vector<FastReq>& pending_fast, int64_t now_ns);
+  FastBatchPlan plan_fast_batch(
+      FastShard& fs, std::vector<FastReq>& pending_fast, int64_t now_ns, int32_t ready_streams);
   void ingest_slow_obs_locked(
       int32_t stream_id,
       const torch::Tensor& obs,

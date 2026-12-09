@@ -112,6 +112,13 @@ def _make_engine_from_deployment(
     )
 
 
+def _reset_deployment_episodes(dep: DualSystemDeployment) -> None:
+    for fh in dep.fast_shards:
+        reset_fn = getattr(fh, "reset_episode", None)
+        if callable(reset_fn):
+            reset_fn()
+
+
 def verify_bf16_parity(
     dep_bf16: DualSystemDeployment,
     *,
@@ -126,6 +133,7 @@ def verify_bf16_parity(
     B = s_obs.size(0)
 
     # Compute pure uncompiled Eager reference BEFORE DuoRT compiles dep_bf16.fast_shards
+    _reset_deployment_episodes(dep_bf16)
     ref_chunks = eager_reference_forward(
         dep_bf16.slow_replicas[0],
         dep_bf16.fast_shards[0],
@@ -135,6 +143,7 @@ def verify_bf16_parity(
         pref_zero[:1],
         prefix_valid=torch.zeros((1,), dtype=torch.bool),
     ).float().cpu()
+    _reset_deployment_episodes(dep_bf16)
 
     eng_bf16 = _make_engine_from_deployment(
         dep_bf16,
@@ -602,6 +611,7 @@ def _calibrate_closed_loop_axis(
     p_zero = torch.zeros((1, prefix_steps, dep.action_dim), dtype=torch.bfloat16)
 
     if use_rtc_equilibrium:
+        _reset_deployment_episodes(dep)
         a0_init = eager_reference_forward(
             dep.slow_replicas[0], dep.fast_shards[0], dep.channel, obs_mid, f_mid, p_zero
         )[0, prefix_steps:].mean(dim=0)
@@ -615,6 +625,7 @@ def _calibrate_closed_loop_axis(
     means: List[torch.Tensor] = []
     intra_res: List[torch.Tensor] = []
     for al in alphas:
+        _reset_deployment_episodes(dep)
         obs_al = _render_closed_loop_slow_obs(al, obs_neg, obs_pos)
         f_al = _build_closed_loop_fast_obs(f_ref[0], 0.0, 0.0, al * target_amp).unsqueeze(0)
         win = eager_reference_forward(
@@ -623,6 +634,7 @@ def _calibrate_closed_loop_axis(
         m_al = win.mean(dim=0)
         means.append(m_al)
         intra_res.append(win - m_al.unsqueeze(0))
+    _reset_deployment_episodes(dep)
 
     act_zero = means[3]
     X = torch.stack([m - act_zero for m in means], dim=0)  # [7, D_act]
@@ -948,6 +960,7 @@ def run_full_topology_suite(
     p_s_obs = torch.rand((B_par, *dep_duort.slow_obs_shape), generator=gen_p, dtype=torch.bfloat16)
     p_f_obs = torch.randn((B_par, *dep_duort.fast_obs_shape), generator=gen_p, dtype=torch.bfloat16) * 0.2
     p_pref = torch.zeros((B_par, prefix_steps, dep_duort.action_dim), dtype=torch.bfloat16)
+    _reset_deployment_episodes(dep_duort)
     fp8_chunks = eager_reference_forward(
         dep_duort.slow_replicas[0],
         dep_duort.fast_shards[0],
@@ -957,6 +970,7 @@ def run_full_topology_suite(
         p_pref[:1],
         prefix_valid=torch.zeros((1,), dtype=torch.bool),
     ).float().cpu()
+    _reset_deployment_episodes(dep_duort)
 
     gen = torch.Generator().manual_seed(777)
     obs_a, obs_b = _make_orthogonal_scenes(dep_duort.slow_obs_shape, gen)
@@ -1064,6 +1078,8 @@ def run_full_topology_suite(
         num_streams=probe_n, slow_devices=slow_devices, fast_devices=fast_devices,
         episode_sec=4.0, deadline_ms=deadline_ms,
     )
+    gc.collect()
+    torch.cuda.empty_cache()
 
     parity, ref_chunks = verify_bf16_parity(
         dep_bf16,

@@ -24,11 +24,11 @@ from ..layers import (
     Qwen3VLVisionBlock,
     Qwen3VLVisionPatchMerger,
     RMSNorm,
+    apply_ada_rmsnorm_modulation,
     apply_rope_cos_sin,
     calibrate_fp8_submodules,
-    merge_attention_lse,
+    merge_suffix_self_attention,
     require_fp8_device,
-    suffix_self_attention_with_lse,
 )
 from .config import (
     SpiritConfig,
@@ -850,52 +850,11 @@ class _SpiritAdaRMSNorm(nn.Module):
         binder.sub("norm", self.norm)
         binder.sub("linear", self.linear)
 
-    def forward(self, x: torch.Tensor, temb_silu: torch.Tensor) -> torch.Tensor:
-        scale, shift = self.linear(temb_silu).chunk(2, dim=-1)
-        h = self.norm(x).float()
-        out = h * (1.0 + scale.float().unsqueeze(1)) + shift.float().unsqueeze(1)
-        return out.to(dtype=x.dtype)
+    def project_modulation(self, temb_silu: torch.Tensor) -> torch.Tensor:
+        return self.linear(temb_silu)
 
-
-def _spirit_state_action_suffix_attn_with_lse(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Suffix self-attention + LSE when ``use_state=True`` (token 0 sees only token 0; actions see all)."""
-    bsz, s_len, h_q, dim = q.shape
-    h_kv = k.size(2)
-    groups = h_q // h_kv
-    scale = 1.0 / math.sqrt(dim)
-
-    if groups > 1:
-        k_full = k.unsqueeze(3).expand(bsz, s_len, h_kv, groups, dim).reshape(bsz, s_len, h_q, dim)
-        v_full = v.unsqueeze(3).expand(bsz, s_len, h_kv, groups, dim).reshape(bsz, s_len, h_q, dim)
-    else:
-        k_full = k
-        v_full = v
-
-    out_st = v_full[:, :1]
-    lse_st = (q[:, :1].float() * k_full[:, :1].float()).sum(dim=-1) * scale
-
-    if q.is_cuda:
-        qt_act = q[:, 1:].transpose(1, 2).contiguous()
-        kt_all = k_full.transpose(1, 2).contiguous()
-        vt_all = v_full.transpose(1, 2).contiguous()
-        out_act_t, lse_act_t, *_ = torch.ops.aten._scaled_dot_product_flash_attention(
-            qt_act, kt_all, vt_all, 0.0, False, False, scale=scale
-        )
-        out_act = out_act_t.transpose(1, 2)
-        lse_act = lse_act_t.transpose(1, 2)
-    else:
-        scores = torch.matmul(q[:, 1:].transpose(1, 2).float(), k_full.transpose(1, 2).float().transpose(-1, -2)) * scale
-        lse_act = torch.logsumexp(scores, dim=-1).transpose(1, 2)
-        probs = torch.softmax(scores, dim=-1).to(dtype=v_full.dtype)
-        out_act = torch.matmul(probs, v_full.transpose(1, 2)).transpose(1, 2)
-    return (
-        torch.cat([out_st, out_act], dim=1).contiguous(),
-        torch.cat([lse_st, lse_act], dim=1).contiguous(),
-    )
+    def forward(self, x: torch.Tensor, mod: torch.Tensor) -> torch.Tensor:
+        return apply_ada_rmsnorm_modulation(x, mod, eps=self.norm.eps, weight=self.norm.weight)
 
 
 class _SpiritExpertLayer(nn.Module):
@@ -940,7 +899,8 @@ class _SpiritExpertLayer(nn.Module):
     def forward(
         self,
         suffix: torch.Tensor,
-        temb_silu: torch.Tensor,
+        mod_in: torch.Tensor,
+        mod_post: torch.Tensor,
         rope_cos: torch.Tensor,
         rope_sin: torch.Tensor,
         state: SemanticStateView,
@@ -948,7 +908,7 @@ class _SpiritExpertLayer(nn.Module):
     ) -> torch.Tensor:
         bsz, q_len, _ = suffix.shape
         inner = self.num_heads * self.head_dim
-        h = self.input_layernorm(suffix, temb_silu)
+        h = self.input_layernorm(suffix, mod_in)
         q_raw, gate = self.q_proj(h).split([inner, self.num_heads], dim=-1)
 
         sq = self.q_norm(q_raw.view(bsz, q_len, self.num_heads, self.head_dim))
@@ -959,15 +919,13 @@ class _SpiritExpertLayer(nn.Module):
         sk = apply_rope_cos_sin(sk, rope_cos, rope_sin)
 
         out_pre, lse_pre = state.cross_attend(sq, layer_idx, return_lse=True)  # type: ignore[misc]
-        if self.use_state:
-            out_suf, lse_suf = _spirit_state_action_suffix_attn_with_lse(sq, sk, sv)
-        else:
-            out_suf, lse_suf = suffix_self_attention_with_lse(sq, sk, sv, causal=False)
-        merged = merge_attention_lse(out_pre, lse_pre, out_suf, lse_suf)
+        merged = merge_suffix_self_attention(
+            sq, sk, sv, out_pre, lse_pre, state_token_prefix=self.use_state
+        )
 
         gated = (merged.float() * torch.sigmoid(gate.float()).unsqueeze(-1)).to(dtype=suffix.dtype)
         suffix = suffix + self.o_proj(gated.reshape(bsz, q_len, inner))
-        h2 = self.post_attention_layernorm(suffix, temb_silu)
+        h2 = self.post_attention_layernorm(suffix, mod_post)
         return suffix + self.down_proj(F.silu(self.gate_proj(h2)) * self.up_proj(h2))
 
 
@@ -1129,16 +1087,27 @@ class SpiritFastHead(FlowFastHead):
             masked_obs = fast_obs.float() * self.state_valid_mask
             state_tok = self.state_proj(masked_obs[:, None, :]).to(torch.bfloat16)
 
-        temb_all = self.time_linear_2(F.silu(self.time_linear_1(self.step_time_sin.to(torch.bfloat16))))
+        num_steps = int(self.num_flow_steps)
+        temb_all = self.time_linear_2(F.silu(self.time_linear_1(self.step_time_sin[:num_steps].to(torch.bfloat16))))
         temb_silu_all = F.silu(temb_all)
+        layer_mods_by_step: List[List[Tuple[torch.Tensor, torch.Tensor]]] = [[] for _ in range(num_steps)]
+        for layer in self.layers:
+            assert isinstance(layer, _SpiritExpertLayer)
+            m_in = layer.input_layernorm.project_modulation(temb_silu_all)
+            m_post = layer.post_attention_layernorm.project_modulation(temb_silu_all)
+            for s_i in range(num_steps):
+                layer_mods_by_step[s_i].append((m_in[s_i : s_i + 1], m_post[s_i : s_i + 1]))
+        f_all = self.proj_out(temb_silu_all)
+        final_mods = [f_all[s_i : s_i + 1] for s_i in range(num_steps)]
 
         def _step_fn(x_t: torch.Tensor, step_idx: int) -> torch.Tensor:
             act_emb = self.action_in_proj(x_t).to(torch.bfloat16)
             suffix = torch.cat([state_tok, act_emb], dim=1) if state_tok is not None else act_emb
-            temb_silu = temb_silu_all[step_idx : step_idx + 1].expand(bsz, -1)
+            step_mods = layer_mods_by_step[step_idx]
             for l_i, layer in enumerate(self.layers):
-                suffix = layer(suffix, temb_silu, rope_cos, rope_sin, state, l_i)
-            shift, scale = self.proj_out(temb_silu).chunk(2, dim=-1)
+                mod_in, mod_post = step_mods[l_i]
+                suffix = layer(suffix, mod_in, mod_post, rope_cos, rope_sin, state, l_i)
+            shift, scale = final_mods[step_idx].chunk(2, dim=-1)
             normed = self.norm_out(suffix).float()
             finished = normed * (1.0 + scale.float().unsqueeze(1)) + shift.float().unsqueeze(1)
             return self.action_out_proj(finished[:, -self.model_chunk_size :])

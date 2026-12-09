@@ -20,7 +20,7 @@ from ..base import (
     validate_fast_precision,
 )
 from ..hub import WeightBinder, load_hf_tokenizer
-from ..layers import FP8Linear, RMSNorm, calibrate_fp8_submodules
+from ..layers import FP8Linear, RMSNorm, apply_rmsnorm, calibrate_fp8_submodules
 from .config import MolmoAct2Config, resolve_molmoact2_checkpoint
 from .processor import build_molmoact2_robot_prompt
 
@@ -58,13 +58,17 @@ def _build_pooling_table(grid_h: int, grid_w: int, pool_h: int, pool_w: int) -> 
 class _ParameterlessRMSNorm(nn.Module):
     """Parameterless fp32-variance RMSNorm matching ``ActionExpertRMSNorm(elementwise_affine=False)``."""
 
-    def __init__(self, eps: float = 1e-6) -> None:
+    def __init__(self, dim: int, eps: float = 1e-6, device: Optional[Union[str, torch.device]] = None) -> None:
         super().__init__()
         self.eps = eps
+        self.register_buffer(
+            "_zero_weight",
+            torch.zeros((dim,), dtype=torch.bfloat16, device=device),
+            persistent=False,
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        xf = x.float()
-        return (xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)).to(dtype=x.dtype)
+        return apply_rmsnorm(x, self._zero_weight, eps=self.eps, unit_offset=True)
 
 
 class _ViTMultiHeadAttention(nn.Module):
@@ -88,9 +92,15 @@ class _ViTMultiHeadAttention(nn.Module):
         self.float32_attention = float32_attention
         in_d = input_dim if input_dim is not None else hidden_size
 
-        self.wq = nn.Linear(in_d, num_heads * head_dim, bias=True, device=device, dtype=torch.bfloat16)
-        self.wk = nn.Linear(in_d, num_kv_heads * head_dim, bias=True, device=device, dtype=torch.bfloat16)
-        self.wv = nn.Linear(in_d, num_kv_heads * head_dim, bias=True, device=device, dtype=torch.bfloat16)
+        self.wq = mark_sliceable(
+            nn.Linear(in_d, num_heads * head_dim, bias=True, device=device, dtype=torch.bfloat16)
+        )
+        self.wk = mark_sliceable(
+            nn.Linear(in_d, num_kv_heads * head_dim, bias=True, device=device, dtype=torch.bfloat16)
+        )
+        self.wv = mark_sliceable(
+            nn.Linear(in_d, num_kv_heads * head_dim, bias=True, device=device, dtype=torch.bfloat16)
+        )
         self.wo = mark_sliceable(
             nn.Linear(num_heads * head_dim, hidden_size, bias=True, device=device, dtype=torch.bfloat16)
         )
@@ -181,8 +191,8 @@ class MolmoAct2VisionTower(nn.Module):
             torch.zeros((cfg.image_num_pos, cfg.vit_hidden_size), dtype=torch.bfloat16, device=device),
             requires_grad=False,
         )
-        self.patch_embedding = nn.Linear(
-            p * p * 3, cfg.vit_hidden_size, bias=True, device=device, dtype=torch.bfloat16
+        self.patch_embedding = mark_sliceable(
+            nn.Linear(p * p * 3, cfg.vit_hidden_size, bias=True, device=device, dtype=torch.bfloat16)
         )
         self.resblocks = nn.ModuleList(
             [_MolmoAct2VisionBlock(cfg, device=device) for _ in range(cfg.vit_active_layers)]
@@ -954,7 +964,12 @@ class MolmoAct2SlowStage(SlowBackbone):
             cam_valid = obs.amin(dim=(2, 3, 4)) >= 0.0
             n_valid_b = cam_valid.sum(dim=1).clamp(0, v).to(dtype=torch.long)
 
-            vis_per_cam = self.vision_backbone(obs.flatten(0, 1)).view(b, v, tok_per_cam, self.cfg.hidden_size)
+            flat_imgs = obs.flatten(0, 1)
+            if flat_imgs.size(0) <= 4:
+                vis_flat = self.vision_backbone(flat_imgs)
+            else:
+                vis_flat = torch.cat([self.vision_backbone(ch_imgs) for ch_imgs in flat_imgs.split(4, dim=0)], dim=0)
+            vis_per_cam = vis_flat.view(b, v, tok_per_cam, self.cfg.hidden_size)
             cam_order = torch.argsort((~cam_valid).to(dtype=torch.int32), dim=1, stable=True)
             vis_packed = vis_per_cam.gather(
                 1, cam_order[:, :, None, None].expand(-1, -1, tok_per_cam, self.cfg.hidden_size)
@@ -998,17 +1013,17 @@ class MolmoAct2SlowStage(SlowBackbone):
             x, kv_flat = blk(x, self.rope_cos, self.rope_sin, attn_bias)
             layer_kvs.append(kv_flat)
 
-        cat_kv = torch.cat(layer_kvs, dim=-1)
         if not self.is_last_stage:
+            cat_kv = torch.cat(layer_kvs, dim=-1)
             pos = torch.arange(self.cfg.max_seq_len, device=x.device, dtype=seq_lens.dtype)
             valid_f = (pos.unsqueeze(0) < seq_lens.unsqueeze(1)).to(dtype=x.dtype)
             flags = torch.stack([valid_f, tt.to(dtype=x.dtype), enc_mask, depth_mask], dim=-1)
             return torch.cat([x, flags, cat_kv], dim=-1), None, seq_lens
 
-        tail = torch.zeros((x.size(0), self.cfg.max_seq_len, 4), dtype=cat_kv.dtype, device=cat_kv.device)
+        tail = torch.zeros((x.size(0), self.cfg.max_seq_len, 4), dtype=x.dtype, device=x.device)
         tail[:, :, 0] = enc_mask
         tail[:, :, 1] = depth_mask
-        channel_buf = torch.cat([cat_kv, tail], dim=-1)
+        channel_buf = torch.cat([*layer_kvs, tail], dim=-1)
         assert self.ln_f is not None
         return channel_buf, self.ln_f(x), seq_lens
 
@@ -1106,11 +1121,13 @@ class _ActionExpertBlock(nn.Module):
         self.use_rope = cfg.action_rope
         mlp_dim = cfg.action_mlp_dim
 
-        self.self_norm = _ParameterlessRMSNorm(eps=1e-6)
-        self.cross_norm = _ParameterlessRMSNorm(eps=1e-6)
-        self.ff_norm = _ParameterlessRMSNorm(eps=1e-6)
+        self.self_norm = _ParameterlessRMSNorm(hid, eps=1e-6, device=device)
+        self.cross_norm = _ParameterlessRMSNorm(hid, eps=1e-6, device=device)
+        self.ff_norm = _ParameterlessRMSNorm(hid, eps=1e-6, device=device)
         self.qk_norm: Optional[_ParameterlessRMSNorm] = (
-            _ParameterlessRMSNorm(eps=cfg.action_qk_norm_eps) if cfg.action_qk_norm else None
+            _ParameterlessRMSNorm(self.head_dim, eps=cfg.action_qk_norm_eps, device=device)
+            if cfg.action_qk_norm
+            else None
         )
 
         self.sa_qkv = FP8Linear(hid, hid * 3, bias=True, use_fp8=use_fp8, device=device)
@@ -1227,15 +1244,19 @@ class MolmoAct2FastHead(FlowFastHead):
         self.action_embed = nn.Linear(cfg.max_action_dim, hid, bias=True, device=dev, dtype=torch.bfloat16)
         self.context_k_proj = FP8Linear(kv_in, hid, bias=False, use_fp8=fp8_ctx, device=dev)
         self.context_v_proj = FP8Linear(kv_in, hid, bias=False, use_fp8=fp8_ctx, device=dev)
-        self.context_norm: nn.Module = _ParameterlessRMSNorm(eps=1e-6) if cfg.context_layer_norm else nn.Identity()
+        self.context_norm: nn.Module = (
+            _ParameterlessRMSNorm(hid, eps=1e-6, device=dev) if cfg.context_layer_norm else nn.Identity()
+        )
         self.cross_k_norm: Optional[_ParameterlessRMSNorm] = (
-            _ParameterlessRMSNorm(eps=cfg.action_qk_norm_eps) if cfg.action_qk_norm else None
+            _ParameterlessRMSNorm(cfg.action_head_dim, eps=cfg.action_qk_norm_eps, device=dev)
+            if cfg.action_qk_norm
+            else None
         )
 
         self.blocks = nn.ModuleList(
             [_ActionExpertBlock(cfg, use_fp8=fp8_blk, device=dev) for _ in range(cfg.action_num_layers)]
         )
-        self.final_norm = _ParameterlessRMSNorm(eps=1e-6)
+        self.final_norm = _ParameterlessRMSNorm(hid, eps=1e-6, device=dev)
         self.final_mod = nn.Linear(hid, 2 * hid, bias=True, device=dev, dtype=torch.bfloat16)
         self.final_linear = nn.Linear(hid, cfg.max_action_dim, bias=True, device=dev, dtype=torch.bfloat16)
 

@@ -17,10 +17,11 @@ from ..layers import (
     FP8Linear,
     Qwen3VLVisionTower,
     RMSNorm,
-    apply_rope_1d,
+    apply_ada_rmsnorm_modulation,
     apply_rope_cos_sin,
+    build_rope_1d_cos_sin,
     calibrate_fp8_submodules,
-    merge_attention_lse,
+    merge_suffix_self_attention,
     require_fp8_device,
     sinusoidal_time_embedding,
 )
@@ -685,12 +686,11 @@ class LingBotAdaRMSNorm(nn.Module):
         binder.sub("gamma", self.gamma)
         binder.sub("beta", self.beta)
 
-    def forward(self, x: torch.Tensor, cond_f32: torch.Tensor) -> torch.Tensor:
-        x_f = x.float()
-        normed = self.weight * (x_f * torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + self.eps))
-        g = self.gamma(cond_f32).unsqueeze(1)
-        b = self.beta(cond_f32).unsqueeze(1)
-        return ((1.0 + g) * normed + b).to(dtype=torch.bfloat16)
+    def project_modulation(self, cond_f32: torch.Tensor) -> torch.Tensor:
+        return torch.cat([self.gamma(cond_f32), self.beta(cond_f32)], dim=-1)
+
+    def forward(self, x: torch.Tensor, mod_f32: torch.Tensor) -> torch.Tensor:
+        return apply_ada_rmsnorm_modulation(x, mod_f32, eps=self.eps, weight=self.weight)
 
 
 @triton.jit
@@ -1385,51 +1385,6 @@ class _LingBotDenseMLP(nn.Module):
         return self.down(F.silu(g) * u)
 
 
-def _lingbot_suffix_self_attention_with_lse(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Exact suffix self-attention + float32 LSE for ``[state_tok, action_toks_1..50]``.
-
-    Per ``FlowMatching.embed_suffix`` (``att_masks[:, :2] = True``):
-    - Token ``0`` (robot state) attends ONLY to token ``0`` (closed-form single-key attention).
-    - Tokens ``1..N-1`` (50 action tokens) attend bidirectionally to ALL ``0..N-1`` suffix tokens.
-    """
-    B, S_len, H_q, D = q.shape
-    H_kv = k.size(2)
-    groups = H_q // H_kv
-    scale = 1.0 / math.sqrt(D)
-
-    if groups > 1:
-        k_full = k.unsqueeze(3).expand(B, S_len, H_kv, groups, D).reshape(B, S_len, H_q, D)
-        v_full = v.unsqueeze(3).expand(B, S_len, H_kv, groups, D).reshape(B, S_len, H_q, D)
-    else:
-        k_full = k
-        v_full = v
-
-    # Token 0 (state): single-key exact attention & LSE
-    q_st = q[:, :1]
-    k_st = k_full[:, :1]
-    out_st = v_full[:, :1]
-    lse_st = (q_st.float() * k_st.float()).sum(dim=-1) * scale
-
-    # Tokens 1..S-1 (action chunk): FlashAttention-2 over all S_len suffix keys/values
-    qt_act = q[:, 1:].transpose(1, 2).contiguous()
-    kt_all = k_full.transpose(1, 2).contiguous()
-    vt_all = v_full.transpose(1, 2).contiguous()
-    out_act_t, lse_act_t, *_ = torch.ops.aten._scaled_dot_product_flash_attention(
-        qt_act, kt_all, vt_all, 0.0, False, False, scale=scale
-    )
-    out_act = out_act_t.transpose(1, 2)
-    lse_act = lse_act_t.transpose(1, 2)
-
-    return (
-        torch.cat([out_st, out_act], dim=1).contiguous(),
-        torch.cat([lse_st, lse_act], dim=1).contiguous(),
-    )
-
-
 class LingBotExpertLayer(nn.Module):
     def __init__(
         self,
@@ -1487,28 +1442,34 @@ class LingBotExpertLayer(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
-        cond_f32: torch.Tensor,
-        pos_ids: torch.Tensor,
+        mod_in: Optional[torch.Tensor],
+        mod_post: Optional[torch.Tensor],
+        rope_cos: torch.Tensor,
+        rope_sin: torch.Tensor,
         state: SemanticStateView,
         layer_idx: int,
     ) -> torch.Tensor:
         B, Q_len, _ = x.shape
-        h = self.input_layernorm(x, cond_f32) if self.adanorm_time else self.input_layernorm(x)
+        if self.adanorm_time:
+            assert mod_in is not None
+            h = self.input_layernorm(x, mod_in)
+        else:
+            h = self.input_layernorm(x)
         qkv = self.qkv_proj(h)
         q, k_suf, v_suf = qkv.split([self.q_dim, self.kv_dim, self.kv_dim], dim=-1)
-        q = q.view(B, Q_len, self.num_heads, self.head_dim)
-        k_suf = k_suf.view(B, Q_len, self.num_kv_heads, self.head_dim)
+        q = apply_rope_cos_sin(q.view(B, Q_len, self.num_heads, self.head_dim), rope_cos, rope_sin)
+        k_suf = apply_rope_cos_sin(k_suf.view(B, Q_len, self.num_kv_heads, self.head_dim), rope_cos, rope_sin)
         v_suf = v_suf.view(B, Q_len, self.num_kv_heads, self.head_dim)
 
-        q = apply_rope_1d(q, pos_ids, rope_theta=self.rope_theta)
-        k_suf = apply_rope_1d(k_suf, pos_ids, rope_theta=self.rope_theta)
-
         out_pre, lse_pre = state.cross_attend(q, layer_idx, return_lse=True)  # type: ignore[misc]
-        out_suf, lse_suf = _lingbot_suffix_self_attention_with_lse(q, k_suf, v_suf)
-        attn_out = merge_attention_lse(out_pre, lse_pre, out_suf, lse_suf)
+        attn_out = merge_suffix_self_attention(q, k_suf, v_suf, out_pre, lse_pre, state_token_prefix=True)
 
         x = x + self.o_proj(attn_out.reshape(B, Q_len, self.q_dim))
-        h2 = self.post_attention_layernorm(x, cond_f32) if self.adanorm_time else self.post_attention_layernorm(x)
+        if self.adanorm_time:
+            assert mod_post is not None
+            h2 = self.post_attention_layernorm(x, mod_post)
+        else:
+            h2 = self.post_attention_layernorm(x)
         return x + self.mlp(h2)
 
 
@@ -1690,12 +1651,43 @@ class LingBotFastHead(FlowFastHead):
             for m in moe_mods:
                 m.finish_calibration()
 
+    def _compute_step_modulations(
+        self,
+    ) -> Tuple[List[List[Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]]], List[Optional[torch.Tensor]]]:
+        num_steps = int(self.num_flow_steps)
+        sin_all = self.step_sin_embs[:num_steps]
+        layer_mods_by_step: List[List[Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]]] = [
+            [] for _ in range(num_steps)
+        ]
+        for layer in self.layers:
+            assert isinstance(layer, LingBotExpertLayer)
+            if layer.adanorm_time:
+                assert isinstance(layer.input_layernorm, LingBotAdaRMSNorm)
+                assert isinstance(layer.post_attention_layernorm, LingBotAdaRMSNorm)
+                m_in = layer.input_layernorm.project_modulation(sin_all)
+                m_post = layer.post_attention_layernorm.project_modulation(sin_all)
+                for s_i in range(num_steps):
+                    layer_mods_by_step[s_i].append((m_in[s_i : s_i + 1], m_post[s_i : s_i + 1]))
+            else:
+                for s_i in range(num_steps):
+                    layer_mods_by_step[s_i].append((None, None))
+        if self.cfg.final_norm_adanorm:
+            assert isinstance(self.final_norm, LingBotAdaRMSNorm)
+            f_all = self.final_norm.project_modulation(sin_all)
+            final_mods: List[Optional[torch.Tensor]] = [f_all[s_i : s_i + 1] for s_i in range(num_steps)]
+        else:
+            final_mods = [None for _ in range(num_steps)]
+        return layer_mods_by_step, final_mods
+
     def _step_velocity(
         self,
         state_emb_f32: torch.Tensor,
         x_t_f32: torch.Tensor,
         step_idx: int,
-        pos_ids: torch.Tensor,
+        rope_cos: torch.Tensor,
+        rope_sin: torch.Tensor,
+        layer_mods_by_step: List[List[Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]]],
+        final_mods: List[Optional[torch.Tensor]],
         state: SemanticStateView,
     ) -> torch.Tensor:
         B = x_t_f32.size(0)
@@ -1707,9 +1699,16 @@ class LingBotFastHead(FlowFastHead):
         )
 
         h = torch.cat([state_emb_f32, act_time_f32], dim=1).to(torch.bfloat16)
+        step_mods = layer_mods_by_step[step_idx]
         for idx, layer in enumerate(self.layers):
-            h = layer(h, sin_emb_f32, pos_ids, state, idx)
-        h_out = self.final_norm(h, sin_emb_f32) if self.cfg.final_norm_adanorm else self.final_norm(h)
+            mod_in, mod_post = step_mods[idx]
+            h = layer(h, mod_in, mod_post, rope_cos, rope_sin, state, idx)
+        if self.cfg.final_norm_adanorm:
+            f_mod = final_mods[step_idx]
+            assert f_mod is not None
+            h_out = self.final_norm(h, f_mod)
+        else:
+            h_out = self.final_norm(h)
         return self.action_out_proj(h_out[:, -self.chunk_size :, :].float())
 
     def prepare_flow_velocity(
@@ -1720,7 +1719,13 @@ class LingBotFastHead(FlowFastHead):
         state_emb_f32 = self.state_proj(fast_obs.float()).unsqueeze(1)
         prefix_offsets = (state.seq_lens.to(torch.int64) + self.cfg.mrope_delta).clamp_min(0)
         pos_ids = prefix_offsets.unsqueeze(1) + self.suffix_offsets.unsqueeze(0)
-        return lambda x_t, step: self._step_velocity(state_emb_f32, x_t, step, pos_ids, state)
+        rope_cos, rope_sin = build_rope_1d_cos_sin(
+            pos_ids, self.cfg.action_head_dim, rope_theta=self.cfg.rope_theta
+        )
+        layer_mods_by_step, final_mods = self._compute_step_modulations()
+        return lambda x_t, step: self._step_velocity(
+            state_emb_f32, x_t, step, rope_cos, rope_sin, layer_mods_by_step, final_mods, state
+        )
 
 
 def _infer_lingbot_align_kwargs(

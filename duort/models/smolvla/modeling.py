@@ -15,11 +15,11 @@ from ..layers import (
     FP8Linear,
     RMSNorm,
     SigLIPVisionTower,
-    apply_rope_1d,
+    apply_rope_cos_sin,
+    build_rope_1d_cos_sin,
     calibrate_fp8_submodules,
-    merge_attention_lse,
+    merge_suffix_self_attention,
     sinusoidal_time_embedding,
-    suffix_self_attention_with_lse,
 )
 from .config import SmolVLAConfig, _SMOLVLM_TOKENIZER_REPO
 from .processor import SmolVLAProcessor
@@ -76,6 +76,8 @@ class SmolVLMSlowLayer(nn.Module):
         self,
         x: torch.Tensor,
         pos_ids: torch.Tensor,
+        pos_cos: torch.Tensor,
+        pos_sin: torch.Tensor,
         seq_lens: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         B, S, _ = x.shape
@@ -83,8 +85,8 @@ class SmolVLMSlowLayer(nn.Module):
         q = self.q_proj(h).view(B, S, self.num_heads, self.head_dim)
         k = self.k_proj(h).view(B, S, self.num_kv_heads, self.head_dim)
         v = self.v_proj(h).view(B, S, self.num_kv_heads, self.head_dim)
-        q = apply_rope_1d(q, pos_ids)
-        k = apply_rope_1d(k, pos_ids)
+        q = apply_rope_cos_sin(q, pos_cos, pos_sin)
+        k = apply_rope_cos_sin(k, pos_cos, pos_sin)
 
         groups = self.num_heads // self.num_kv_heads
         k_exp = k.transpose(1, 2).repeat_interleave(groups, dim=1)
@@ -386,8 +388,9 @@ class SmolVLASlowStage(SlowBackbone):
             x = self.encode_prefix(obs_or_hidden, prompt_slot_ids=slot_ids, seq_lens=seq_lens)
         else:
             x = obs_or_hidden
+        pos_cos, pos_sin = build_rope_1d_cos_sin(self.pos_ids, self.cfg.head_dim)
         for local_i, layer in enumerate(self.layers):
-            x, k_tsc, v_tsc = layer(x, self.pos_ids, seq_lens)
+            x, k_tsc, v_tsc = layer(x, self.pos_ids, pos_cos, pos_sin, seq_lens)
             ctx.write_layer_kv(self.layer_start + local_i, k_tsc, v_tsc)
         if self.is_last_stage and self.final_norm is not None:
             x = self.final_norm(x)
@@ -498,8 +501,10 @@ class SmolVLAExpertLayer(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
-        joint_pos_ids: torch.Tensor,
-        zero_pos_ids: torch.Tensor,
+        joint_cos: torch.Tensor,
+        joint_sin: torch.Tensor,
+        zero_cos: torch.Tensor,
+        zero_sin: torch.Tensor,
         state: SemanticStateView,
         layer_idx: int,
     ) -> torch.Tensor:
@@ -510,15 +515,14 @@ class SmolVLAExpertLayer(nn.Module):
             assert self.qkv_proj is not None
             qkv = self.qkv_proj(h)
             q, k_suf, v_suf = qkv.split([self.q_dim, self.kv_dim, self.kv_dim], dim=-1)
-            q = apply_rope_1d(q.view(B, Q_len, self.num_heads, self.head_dim), joint_pos_ids)
-            k_suf = apply_rope_1d(k_suf.view(B, Q_len, self.num_kv_heads, self.head_dim), joint_pos_ids)
+            q = apply_rope_cos_sin(q.view(B, Q_len, self.num_heads, self.head_dim), joint_cos, joint_sin)
+            k_suf = apply_rope_cos_sin(k_suf.view(B, Q_len, self.num_kv_heads, self.head_dim), joint_cos, joint_sin)
             v_suf = v_suf.view(B, Q_len, self.num_kv_heads, self.head_dim)
             out_pre, lse_pre = state.cross_attend(q, layer_idx, return_lse=True)  # type: ignore[misc]
-            out_suf, lse_suf = suffix_self_attention_with_lse(q, k_suf, v_suf, causal=True)
-            attn_out = merge_attention_lse(out_pre, lse_pre, out_suf, lse_suf)
+            attn_out = merge_suffix_self_attention(q, k_suf, v_suf, out_pre, lse_pre, causal=True)
         else:
             assert self.q_proj is not None
-            q = apply_rope_1d(self.q_proj(h).view(B, Q_len, self.num_heads, self.head_dim), zero_pos_ids)
+            q = apply_rope_cos_sin(self.q_proj(h).view(B, Q_len, self.num_heads, self.head_dim), zero_cos, zero_sin)
             attn_out = state.cross_attend(q, layer_idx)  # type: ignore[assignment]
 
         x = x + self.o_proj(attn_out.reshape(B, Q_len, self.q_dim))
@@ -680,7 +684,10 @@ class SmolVLAFastHead(FlowFastHead):
         self,
         x_t: torch.Tensor,
         step_idx: int,
-        joint_pos_ids: torch.Tensor,
+        joint_cos: torch.Tensor,
+        joint_sin: torch.Tensor,
+        zero_cos: torch.Tensor,
+        zero_sin: torch.Tensor,
         state: SemanticStateView,
     ) -> torch.Tensor:
         act_emb = self.action_in_proj(x_t.to(torch.bfloat16))
@@ -688,7 +695,7 @@ class SmolVLAFastHead(FlowFastHead):
         h = self.action_time_mlp_out(F.silu(self.action_time_mlp_in(torch.cat([act_emb, t_exp], dim=-1))))
 
         for idx, layer in enumerate(self.layers):
-            h = layer(h, joint_pos_ids, self.suffix_offsets, state, idx)
+            h = layer(h, joint_cos, joint_sin, zero_cos, zero_sin, state, idx)
         h = self.final_norm(h)
         return self.action_out_proj(h).float()
 
@@ -699,7 +706,11 @@ class SmolVLAFastHead(FlowFastHead):
     ) -> Callable[[torch.Tensor, int], torch.Tensor]:
         del fast_obs
         joint_pos_ids = state.seq_lens.to(torch.int64).unsqueeze(1) + self.suffix_offsets.unsqueeze(0)
-        return lambda x_t, step: self._step_velocity(x_t, step, joint_pos_ids, state)
+        joint_cos, joint_sin = build_rope_1d_cos_sin(joint_pos_ids, self.cfg.head_dim)
+        zero_cos, zero_sin = build_rope_1d_cos_sin(self.suffix_offsets, self.cfg.head_dim)
+        return lambda x_t, step: self._step_velocity(
+            x_t, step, joint_cos, joint_sin, zero_cos, zero_sin, state
+        )
 
 
 def build_smolvla(

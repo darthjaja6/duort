@@ -4,6 +4,7 @@
 #include <pybind11/stl.h>
 #include <torch/extension.h>
 
+#include "fused_ops.h"
 #include "rtc_ring.h"
 #include "scheduler.h"
 #include "tsc_pool.h"
@@ -16,6 +17,70 @@ PYBIND11_MODULE(_duort_C, m) {
   m.doc() = "DuoRT C++/CUDA runtime extension";
 
   m.def("steady_now_ns", &steady_now_ns, "Monotonic steady clock in nanoseconds");
+
+  m.def(
+      "fused_rmsnorm",
+      [](const torch::Tensor& x,
+         const torch::Tensor& weight,
+         torch::Tensor& out,
+         double eps,
+         bool unit_offset) {
+        if (!x.is_cuda()) {
+          throw std::invalid_argument("fused_rmsnorm requires a CUDA tensor");
+        }
+        cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device()).stream();
+        launch_fused_rmsnorm(x, weight, out, static_cast<float>(eps), unit_offset, stream);
+      },
+      "Capturable FP32-variance RMSNorm / GemmaRMSNorm");
+
+  m.def(
+      "fused_ada_rmsnorm",
+      [](const torch::Tensor& x,
+         const torch::Tensor& mod,
+         c10::optional<torch::Tensor> weight,
+         torch::Tensor& out,
+         double eps,
+         int32_t scale_offset,
+         int32_t shift_offset) {
+        if (!x.is_cuda()) {
+          throw std::invalid_argument("fused_ada_rmsnorm requires a CUDA tensor");
+        }
+        cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device()).stream();
+        launch_fused_ada_rmsnorm(
+            x, mod, weight, out, static_cast<float>(eps), scale_offset, shift_offset, stream);
+      },
+      "Capturable FP32-variance Adaptive RMSNorm with FiLM scale/shift");
+
+  m.def(
+      "fused_rope_cos_sin",
+      [](const torch::Tensor& x,
+         const torch::Tensor& cos,
+         const torch::Tensor& sin,
+         torch::Tensor& out) {
+        if (!x.is_cuda()) {
+          throw std::invalid_argument("fused_rope_cos_sin requires a CUDA tensor");
+        }
+        cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device()).stream();
+        launch_fused_rope_cos_sin(x, cos, sin, out, stream);
+      },
+      "Capturable FP32 half-split full or partial RoPE rotation");
+
+  m.def(
+      "fused_suffix_attn_lse_merge",
+      [](const torch::Tensor& q,
+         const torch::Tensor& k_suf,
+         const torch::Tensor& v_suf,
+         const torch::Tensor& out_pre,
+         const torch::Tensor& lse_pre,
+         torch::Tensor& out,
+         int32_t mask_mode) {
+        if (!q.is_cuda()) {
+          throw std::invalid_argument("fused_suffix_attn_lse_merge requires a CUDA tensor");
+        }
+        cudaStream_t stream = at::cuda::getCurrentCUDAStream(q.get_device()).stream();
+        launch_fused_suffix_attn_lse_merge(q, k_suf, v_suf, out_pre, lse_pre, out, mask_mode, stream);
+      },
+      "Capturable GQA suffix self-attention fused with exact FP32 LSE merge");
 
   m.def(
       "write_paged_kv",

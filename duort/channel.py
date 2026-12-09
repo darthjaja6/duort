@@ -193,6 +193,30 @@ def _ensure_custom_ops() -> None:
             torch.empty((B, max_seq_len), dtype=torch.float32, device=v_pool.device),
         )
 
+    @torch.library.custom_op("duort::fused_suffix_attn_lse_merge", mutates_args=())
+    def fused_suffix_attn_lse_merge(
+        q: torch.Tensor,
+        k_suf: torch.Tensor,
+        v_suf: torch.Tensor,
+        out_pre: torch.Tensor,
+        lse_pre: torch.Tensor,
+        mask_mode: int,
+    ) -> torch.Tensor:
+        out = torch.empty_like(q)
+        _load_ext().fused_suffix_attn_lse_merge(q, k_suf, v_suf, out_pre, lse_pre, out, mask_mode)
+        return out
+
+    @fused_suffix_attn_lse_merge.register_fake
+    def _fused_suffix_attn_lse_merge_fake(
+        q: torch.Tensor,
+        k_suf: torch.Tensor,
+        v_suf: torch.Tensor,
+        out_pre: torch.Tensor,
+        lse_pre: torch.Tensor,
+        mask_mode: int,
+    ) -> torch.Tensor:
+        return torch.empty_like(q)
+
     _CUSTOM_OPS_REGISTERED = True
 
 
@@ -553,6 +577,7 @@ class SlowCaptureContext:
         if self._probe_mode:
             self._recorded_hidden = True
             return
+        self.slice_point()
 
         _duort_C = _load_ext()
         assert self.v_pool is not None and self.page_timestamps is not None
@@ -1003,6 +1028,8 @@ class Engine:
             raise ValueError("Stage must either publish to (Slow) or read from (Fast) a TemporalChannel")
         if publishes is not None and fast_obs_is_noise:
             raise ValueError("fast_obs_is_noise only applies to Fast stages (reads=...)")
+        if publishes is not None and (math.isnan(max_slice_ms) or max_slice_ms <= 0.0):
+            raise ValueError(f"max_slice_ms must be > 0, got {max_slice_ms}")
 
         def decorator(fn: Callable) -> Callable:
             if publishes is not None:
@@ -1047,6 +1074,8 @@ class Engine:
         """Registers a P-stage Pipeline-Parallel Slow model across P GPUs (optionally replicated)."""
         if rate_hz <= 0.0:
             raise ValueError("rate_hz must be positive")
+        if math.isnan(max_slice_ms) or max_slice_ms <= 0.0:
+            raise ValueError(f"max_slice_ms must be > 0, got {max_slice_ms}")
         stage_tuple = tuple(stages)
         if not stage_tuple:
             raise ValueError("pipeline stages must be non-empty")
@@ -1403,6 +1432,7 @@ class Engine:
             torch.cuda.synchronize(d)
 
         # 3. Allocate Slow replicas & pipeline stages and capture Slow CUDA Graphs
+        use_micro_slicing = (not remote_slow) and (not self.disaggregated) and (not math.isinf(max_slice_ms))
         active_ctx_holder: List[Optional[SlowCaptureContext]] = [None]
         auto_slice_ids: Set[int] = set()
 
@@ -1410,7 +1440,9 @@ class Engine:
             if (getattr(mod, "_duort_sliceable", False) or id(mod) in auto_slice_ids) and active_ctx_holder[0] is not None:
                 active_ctx_holder[0].slice_point()
 
-        global_hook = nn.modules.module.register_module_forward_hook(_global_slice_hook)
+        global_hook = (
+            nn.modules.module.register_module_forward_hook(_global_slice_hook) if use_micro_slicing else None
+        )
 
         try:
             self.slow_bucket_slices_ms.clear()
@@ -1532,7 +1564,7 @@ class Engine:
                                 window_frames=ch.window_frames,
                                 frame_seq_len=ch.frame_seq_len,
                                 mode=ch.mode,
-                                slice_enabled=not self.disaggregated,
+                                slice_enabled=use_micro_slicing,
                                 layer_offset=l_off,
                                 layer_count=l_cnt,
                                 num_kv_heads=ch.num_kv_heads,
@@ -1558,7 +1590,7 @@ class Engine:
 
                             slow_ctx._trace_mode = "none"
                             invoked_mods: List[nn.Module] = []
-                            if not self.disaggregated:
+                            if use_micro_slicing:
                                 trace_hook = nn.modules.module.register_module_forward_hook(
                                     lambda m, _i, _o: invoked_mods.append(m)
                                 )
@@ -1579,7 +1611,7 @@ class Engine:
                             slow_exec_stream.synchronize()
 
                             split_indices: Set[int] = set()
-                            if not self.disaggregated:
+                            if use_micro_slicing:
                                 best_op_times: Optional[List[float]] = None
                                 for pass_idx in range(5):
                                     if pass_idx > 0:
@@ -1761,7 +1793,8 @@ class Engine:
                     rtc_f.reset_all()
             self._shard_valid_buckets = list(shard_valid_buckets)
         finally:
-            global_hook.remove()
+            if global_hook is not None:
+                global_hook.remove()
             self.scheduler.abort_active_captures()
 
         for d in self.all_devices:
@@ -1983,6 +2016,11 @@ class Engine:
             sched.stop()
             self._running = False
         sched.reset_all_streams(q_init)
+        if self.deployment is not None:
+            for fh in self.deployment.fast_shards:
+                reset_fn = getattr(fh, "reset_episode", None)
+                if callable(reset_fn):
+                    reset_fn()
         if was_running:
             sched.start()
             self._running = True

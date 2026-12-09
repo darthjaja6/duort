@@ -9,7 +9,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from ..channel import SemanticStateView, TemporalChannel, mark_sliceable
+from ..channel import SemanticStateView, TemporalChannel, _ensure_custom_ops, _load_ext, mark_sliceable
 from .base import FastHead, validate_fast_precision
 from .hub import WeightBinder
 
@@ -345,6 +345,25 @@ def capture_slow_calibration_sample(
             lang_buf[int(active_row)].copy_(saved_lang_row)
 
 
+def apply_rmsnorm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    eps: float = 1e-6,
+    unit_offset: bool = False,
+) -> torch.Tensor:
+    """Applies FP32-variance RMSNorm (or unit-offset GemmaRMSNorm when ``unit_offset=True``)."""
+    if x.is_cuda and x.dtype == torch.bfloat16 and not torch.compiler.is_compiling():
+        xc = x.contiguous()
+        out = torch.empty_like(xc)
+        _load_ext().fused_rmsnorm(xc, weight.contiguous(), out, eps, unit_offset)
+        return out
+    x_f = x.float()
+    normed = x_f * torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + eps)
+    w_f = (1.0 + weight.float()) if unit_offset else weight.float()
+    return (normed * w_f).to(dtype=x.dtype)
+
+
 class RMSNorm(nn.Module):
     """Standard float32-variance RMSNorm (Qwen3, SmolLM2, Llama)."""
 
@@ -354,9 +373,7 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones((dim,), dtype=torch.bfloat16, device=device), requires_grad=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x_f = x.float()
-        normed = x_f * torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + self.eps)
-        return (normed * self.weight.float()).to(dtype=x.dtype)
+        return apply_rmsnorm(x, self.weight, eps=self.eps, unit_offset=False)
 
 
 class GemmaRMSNorm(nn.Module):
@@ -368,9 +385,39 @@ class GemmaRMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.zeros((dim,), dtype=torch.bfloat16, device=device), requires_grad=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x_f = x.float()
-        normed = x_f * torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + self.eps)
-        return (normed * (1.0 + self.weight.float())).to(dtype=x.dtype)
+        return apply_rmsnorm(x, self.weight, eps=self.eps, unit_offset=True)
+
+
+def apply_ada_rmsnorm_modulation(
+    x: torch.Tensor,
+    mod: torch.Tensor,
+    *,
+    eps: float = 1e-6,
+    weight: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Applies FP32-variance Adaptive RMSNorm ``(weight * normed) * (1 + scale) + shift`` from packed ``mod``."""
+    dim = x.size(-1)
+    if (
+        x.is_cuda
+        and x.dtype == torch.bfloat16
+        and x.ndim == 3
+        and mod.dtype in (torch.bfloat16, torch.float32)
+        and (mod.ndim == 2 or (mod.ndim == 3 and mod.size(1) == 1))
+        and not torch.compiler.is_compiling()
+    ):
+        xc = x.contiguous()
+        out = torch.empty_like(xc)
+        wc = weight.contiguous() if weight is not None else None
+        _load_ext().fused_ada_rmsnorm(xc, mod.contiguous(), wc, out, eps, 0, dim)
+        return out
+    m3 = mod.unsqueeze(1) if mod.ndim == 2 else mod
+    scale = m3[..., :dim].float()
+    shift = m3[..., dim : 2 * dim].float()
+    x_f = x.float()
+    normed = x_f * torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + eps)
+    if weight is not None:
+        normed = normed * weight.float()
+    return (normed * (1.0 + scale) + shift).to(dtype=x.dtype)
 
 
 class AdaRMSNorm(nn.Module):
@@ -392,15 +439,31 @@ class AdaRMSNorm(nn.Module):
         nn.init.zeros_(self.dense.weight)
         nn.init.zeros_(self.dense.bias)
 
-    def forward(self, x: torch.Tensor, cond: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        mod = self.dense(cond)
-        if mod.ndim == 2:
-            mod = mod.unsqueeze(1)
-        scale, shift, gate = mod.chunk(3, dim=-1)
-        x_f = x.float()
-        normed = x_f * torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + self.eps)
-        out = normed * (1.0 + scale.float()) + shift.float()
-        return out.to(dtype=x.dtype), gate
+    def project_modulation(self, cond: torch.Tensor) -> torch.Tensor:
+        return self.dense(cond)
+
+    def forward(self, x: torch.Tensor, mod: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        m3 = mod.unsqueeze(1) if mod.ndim == 2 else mod
+        out = apply_ada_rmsnorm_modulation(x, m3, eps=self.eps)
+        return out, m3[..., 2 * self.dim :]
+
+
+def build_rope_1d_cos_sin(
+    positions: torch.Tensor,
+    dim: int,
+    *,
+    rope_theta: float = 10000.0,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Precomputes half-split 1D RoPE ``(cos, sin)`` in float32 for ``positions`` ``[S]`` or ``[B, S]``."""
+    d_half = dim // 2
+    freq_seq = torch.arange(d_half, device=positions.device, dtype=torch.float32) / float(d_half)
+    inv_freq = rope_theta ** (-freq_seq)
+    if positions.ndim == 1:
+        angles = positions.float().unsqueeze(0).unsqueeze(-1) * inv_freq.view(1, 1, -1)
+    else:
+        angles = positions.float().unsqueeze(-1) * inv_freq.view(1, 1, -1)
+    angles_full = torch.cat([angles, angles], dim=-1)
+    return torch.cos(angles_full), torch.sin(angles_full)
 
 
 def apply_rope_cos_sin(
@@ -408,35 +471,13 @@ def apply_rope_cos_sin(
     cos: torch.Tensor,
     sin: torch.Tensor,
 ) -> torch.Tensor:
-    """Applies half-split RoPE to [B, S, H, D] using precomputed float32 cos/sin [1|B, S, D] or [S, D]."""
-    d_half = x.size(-1) // 2
-    if cos.ndim == 2:
-        c = cos.float().view(1, cos.size(0), 1, -1)
-        s = sin.float().view(1, sin.size(0), 1, -1)
-    else:
-        c = cos.float().unsqueeze(2)
-        s = sin.float().unsqueeze(2)
-    x_f = x.float()
-    rot = torch.cat([-x_f[..., d_half:], x_f[..., :d_half]], dim=-1)
-    return (x_f * c + rot * s).to(dtype=x.dtype)
-
-
-def apply_rope_1d(
-    x: torch.Tensor,
-    positions: torch.Tensor,
-    *,
-    rope_theta: float = 10000.0,
-) -> torch.Tensor:
-    """Applies half-split 1D Rotary Position Embedding to [B, S, H, D]."""
-    d_half = x.size(-1) // 2
-    freq_seq = torch.arange(d_half, device=x.device, dtype=torch.float32) / float(d_half)
-    inv_freq = rope_theta ** (-freq_seq)
-    if positions.ndim == 1:
-        angles = positions.float().unsqueeze(0).unsqueeze(-1) * inv_freq.view(1, 1, -1)
-    else:
-        angles = positions.float().unsqueeze(-1) * inv_freq.view(1, 1, -1)
-    angles_full = torch.cat([angles, angles], dim=-1)
-    return apply_rope_cos_sin(x, torch.cos(angles_full), torch.sin(angles_full))
+    """Applies full half-split RoPE to ``[B, S, H, D]`` using precomputed ``cos``/``sin`` ``[1|B, S, D]`` or ``[S, D]``."""
+    if cos.size(-1) != x.size(-1) or sin.size(-1) != x.size(-1):
+        raise ValueError(
+            f"apply_rope_cos_sin expects cos/sin last dim == head_dim ({x.size(-1)}), "
+            f"got cos={tuple(cos.shape)}, sin={tuple(sin.shape)}"
+        )
+    return apply_partial_rope_cos_sin(x, cos, sin)
 
 
 def sinusoidal_time_embedding(
@@ -454,42 +495,106 @@ def sinusoidal_time_embedding(
     return torch.cat([torch.sin(angles), torch.cos(angles)], dim=-1)
 
 
-def suffix_self_attention_with_lse(
+def merge_suffix_self_attention(
     q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
+    k_suf: torch.Tensor,
+    v_suf: torch.Tensor,
+    out_pre: torch.Tensor,
+    lse_pre: torch.Tensor,
     *,
     causal: bool = False,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Computes GQA self-attention over suffix tokens [B, Q, H, D] plus exact float32 LSE via FlashAttention-2."""
-    B, Q_len, H_q, D = q.shape
-    H_kv = k.size(2)
-    groups = H_q // H_kv
-    qt = q.transpose(1, 2).contiguous()
-    if groups > 1:
-        kt = k.unsqueeze(3).expand(B, Q_len, H_kv, groups, D).reshape(B, Q_len, H_q, D).transpose(1, 2).contiguous()
-        vt = v.unsqueeze(3).expand(B, Q_len, H_kv, groups, D).reshape(B, Q_len, H_q, D).transpose(1, 2).contiguous()
-    else:
-        kt = k.transpose(1, 2).contiguous()
-        vt = v.transpose(1, 2).contiguous()
-    attn_out, lse, *_ = torch.ops.aten._scaled_dot_product_flash_attention(
-        qt, kt, vt, 0.0, causal, False, scale=1.0 / math.sqrt(D)
-    )
-    return attn_out.transpose(1, 2).contiguous(), lse.transpose(1, 2).contiguous()
-
-
-def merge_attention_lse(
-    out_a: torch.Tensor,
-    lse_a: torch.Tensor,
-    out_b: torch.Tensor,
-    lse_b: torch.Tensor,
+    state_token_prefix: bool = False,
 ) -> torch.Tensor:
-    """Merges two partial attention outputs (e.g. Paged TSC prefix + local suffix) via exact log-sum-exp."""
-    m = torch.maximum(lse_a, lse_b)
-    wa = torch.exp(lse_a - m).unsqueeze(-1)
-    wb = torch.exp(lse_b - m).unsqueeze(-1)
-    merged = (wa * out_a.float() + wb * out_b.float()) / (wa + wb)
-    return merged.to(torch.bfloat16)
+    """Computes GQA suffix self-attention and merges it with Paged TSC prefix attention via exact FP32 LSE."""
+    if causal and state_token_prefix:
+        raise ValueError("causal and state_token_prefix cannot both be True")
+    B, Q_len, H_q, D = q.shape
+    H_kv = k_suf.size(2)
+    if (
+        q.is_cuda
+        and q.dtype == torch.bfloat16
+        and k_suf.dtype == torch.bfloat16
+        and v_suf.dtype == torch.bfloat16
+        and out_pre.dtype == torch.bfloat16
+        and lse_pre.dtype == torch.float32
+        and D in (64, 128, 256)
+        and Q_len <= 128
+        and H_kv >= 1
+        and (H_q % H_kv) == 0
+    ):
+        _ensure_custom_ops()
+        mask_mode = 2 if state_token_prefix else (1 if causal else 0)
+        return torch.ops.duort.fused_suffix_attn_lse_merge(
+            q.contiguous(),
+            k_suf.contiguous(),
+            v_suf.contiguous(),
+            out_pre.contiguous(),
+            lse_pre.contiguous(),
+            mask_mode,
+        )
+
+    groups = H_q // H_kv
+    scale = 1.0 / math.sqrt(D)
+    if groups > 1:
+        k_full = k_suf.unsqueeze(3).expand(B, Q_len, H_kv, groups, D).reshape(B, Q_len, H_q, D)
+        v_full = v_suf.unsqueeze(3).expand(B, Q_len, H_kv, groups, D).reshape(B, Q_len, H_q, D)
+    else:
+        k_full = k_suf
+        v_full = v_suf
+
+    if state_token_prefix:
+        out_st = v_full[:, :1]
+        lse_st = (q[:, :1].float() * k_full[:, :1].float()).sum(dim=-1) * scale
+        if Q_len == 1:
+            out_suf, lse_suf = out_st, lse_st
+        elif q.is_cuda and q.dtype in (torch.bfloat16, torch.float16):
+            out_act_t, lse_act_t, *_ = torch.ops.aten._scaled_dot_product_flash_attention(
+                q[:, 1:].transpose(1, 2).contiguous(),
+                k_full.transpose(1, 2).contiguous(),
+                v_full.transpose(1, 2).contiguous(),
+                0.0,
+                False,
+                False,
+                scale=scale,
+            )
+            out_suf = torch.cat([out_st, out_act_t.transpose(1, 2)], dim=1)
+            lse_suf = torch.cat([lse_st, lse_act_t.transpose(1, 2)], dim=1)
+        else:
+            scores = (
+                torch.matmul(q[:, 1:].transpose(1, 2).float(), k_full.transpose(1, 2).float().transpose(-1, -2))
+                * scale
+            )
+            lse_act = torch.logsumexp(scores, dim=-1).transpose(1, 2)
+            probs = torch.softmax(scores, dim=-1)
+            out_act = torch.matmul(probs, v_full.transpose(1, 2).float()).transpose(1, 2).to(dtype=v_full.dtype)
+            out_suf = torch.cat([out_st, out_act], dim=1)
+            lse_suf = torch.cat([lse_st, lse_act], dim=1)
+    elif q.is_cuda and q.dtype in (torch.bfloat16, torch.float16):
+        attn_out, lse_t, *_ = torch.ops.aten._scaled_dot_product_flash_attention(
+            q.transpose(1, 2).contiguous(),
+            k_full.transpose(1, 2).contiguous(),
+            v_full.transpose(1, 2).contiguous(),
+            0.0,
+            causal,
+            False,
+            scale=scale,
+        )
+        out_suf = attn_out.transpose(1, 2)
+        lse_suf = lse_t.transpose(1, 2)
+    else:
+        scores = torch.matmul(q.transpose(1, 2).float(), k_full.transpose(1, 2).float().transpose(-1, -2)) * scale
+        if causal and Q_len > 1:
+            mask = torch.triu(torch.ones((Q_len, Q_len), dtype=torch.bool, device=q.device), diagonal=1)
+            scores = scores.masked_fill(mask, float("-inf"))
+        lse_suf = torch.logsumexp(scores, dim=-1).transpose(1, 2)
+        probs = torch.softmax(scores, dim=-1)
+        out_suf = torch.matmul(probs, v_full.transpose(1, 2).float()).transpose(1, 2).to(dtype=v_full.dtype)
+
+    m = torch.maximum(lse_pre, lse_suf)
+    wa = torch.exp(lse_pre - m).unsqueeze(-1)
+    wb = torch.exp(lse_suf - m).unsqueeze(-1)
+    merged = (wa * out_pre.float() + wb * out_suf.float()) / (wa + wb)
+    return merged.to(dtype=q.dtype)
 
 
 class SigLIPEncoderLayer(nn.Module):
@@ -1086,6 +1191,17 @@ def apply_partial_rope_cos_sin(
     sin: torch.Tensor,
 ) -> torch.Tensor:
     """Applies half-split RoPE to the leading ``rotary_dim`` channels of ``[B, S, H, D]``."""
+    if (
+        x.is_cuda
+        and x.dtype == torch.bfloat16
+        and cos.dtype in (torch.float32, torch.bfloat16)
+        and sin.dtype == cos.dtype
+        and not torch.compiler.is_compiling()
+    ):
+        xc = x.contiguous()
+        out = torch.empty_like(xc)
+        _load_ext().fused_rope_cos_sin(xc, cos.contiguous(), sin.contiguous(), out)
+        return out
     rot_dim = cos.size(-1)
     d_half = rot_dim // 2
     if cos.ndim == 2:
