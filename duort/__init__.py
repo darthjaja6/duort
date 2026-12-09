@@ -30,6 +30,7 @@ from .models import (
     load_hf_tokenizer,
     resolve_checkpoint,
 )
+from .nvtx import is_nvtx_enabled, nvtx_range, set_nvtx_enabled
 from .remote import RemoteSlowClient, RemoteSlowServer
 
 __all__ = [
@@ -58,7 +59,10 @@ __all__ = [
     "calibrate_fp8_submodules",
     "capture_slow_calibration_sample",
     "deploy_modules",
+    "is_nvtx_enabled",
     "load_hf_tokenizer",
     "mark_sliceable",
+    "nvtx_range",
     "resolve_checkpoint",
+    "set_nvtx_enabled",
 ]

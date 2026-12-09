@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import itertools
 import math
-from typing import List, Optional, Sequence, Tuple, Union
+from typing import Iterator, List, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -27,7 +27,7 @@ def require_fp8_device(device: Union[str, torch.device]) -> None:
 
 
 class FP8Linear(nn.Module):
-    """BF16 or calibrated static-scale FP8 (float8_e4m3fn) Linear layer for CUDA Graph Fast heads."""
+    """BF16 or per-channel-weight FP8 (float8_e4m3fn) Linear layer for CUDA Graph Fast heads."""
 
     def __init__(
         self,
@@ -55,10 +55,11 @@ class FP8Linear(nn.Module):
             self.register_parameter("weight", None)
             init_w = torch.empty((out_features, in_features), dtype=torch.float32, device=dev)
             nn.init.normal_(init_w, mean=0.0, std=0.02)
-            ws = (init_w.abs().amax() / 448.0).clamp_min(1e-12).reshape(1)
-            qf = (init_w / ws).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
+            ch_s = (init_w.abs().amax(dim=1, keepdim=True) * (1.0 / 448.0)).clamp_min(1e-12)
+            qf = (init_w / ch_s).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
             self.register_buffer("w_fp8", qf)
-            self.register_buffer("w_scale", ws)
+            self.register_buffer("unit_scale", torch.ones((1,), dtype=torch.float32, device=dev))
+            self.register_buffer("w_chan_scale", ch_s.t().to(torch.bfloat16).contiguous())
             self.register_buffer("act_scale", torch.full((1,), 8.0 / 448.0, dtype=torch.float32, device=dev))
             self.register_buffer("inv_act_scale", torch.full((1,), 448.0 / 8.0, dtype=torch.float32, device=dev))
         else:
@@ -90,10 +91,12 @@ class FP8Linear(nn.Module):
         if self.use_fp8:
             if dev.type == "cuda":
                 require_fp8_device(dev)
-            ws = (w.abs().amax().float() / 448.0).clamp_min(1e-12).reshape(1)
-            qf = (w.float() / ws).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
+            w_f32 = w.float()
+            ch_s = (w_f32.abs().amax(dim=1, keepdim=True) * (1.0 / 448.0)).clamp_min(1e-12)
+            qf = (w_f32 / ch_s).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
             self.w_fp8.copy_(qf)
-            self.w_scale.copy_(ws)
+            self.unit_scale.fill_(1.0)
+            self.w_chan_scale.copy_(ch_s.t().to(torch.bfloat16))
         else:
             self.weight.copy_(w)
 
@@ -119,7 +122,9 @@ class FP8Linear(nn.Module):
     def finish_calibration(self) -> None:
         if self.use_fp8 and self._calibrating:
             self._calibrating = False
-            s = max(self._obs_amax * 1.25 / 448.0, 1e-4)
+            # float8_e4m3fn is floating-point (4-bit exponent, 3-bit mantissa), so 1.6x range headroom
+            # prevents outlier clipping on unseen observations without sacrificing mantissa precision.
+            s = max(self._obs_amax * 1.6 / 448.0, 1e-4)
             self.act_scale.fill_(s)
             self.inv_act_scale.fill_(1.0 / s)
 
@@ -137,21 +142,41 @@ class FP8Linear(nn.Module):
             x_fp8,
             self.w_fp8.t(),
             scale_a=self.act_scale,
-            scale_b=self.w_scale,
-            bias=self.bias,
+            scale_b=self.unit_scale,
             out_dtype=torch.bfloat16,
         )
+        out_2d = out_2d * self.w_chan_scale
+        if self.bias is not None:
+            out_2d = out_2d + self.bias
         return out_2d.view(*orig_shape, self.out_features)
+
+
+@contextmanager
+def deterministic_calibration_rng(devices: Sequence[Union[int, torch.device]] = ()) -> Iterator[None]:
+    """Scopes CPU and CUDA RNGs to a fixed seed (0) so FP8 calibration scales are 100% reproducible."""
+    cuda_devs = sorted(
+        {
+            int(d) if isinstance(d, int) else (d.index or 0)
+            for d in devices
+            if isinstance(d, int) or torch.device(d).type == "cuda"
+        }
+    )
+    with torch.random.fork_rng(devices=cuda_devs), torch.no_grad():
+        torch.manual_seed(0)
+        for d in cuda_devs:
+            torch.cuda.default_generators[d].manual_seed(0)
+        yield
 
 
 def calibrate_fp8_submodules(root: nn.Module, run_fn) -> None:
     fp8_mods = [m for m in root.modules() if isinstance(m, FP8Linear) and m.use_fp8]
     if not fp8_mods:
         return
+    cuda_devs = sorted({m.w_fp8.device.index or 0 for m in fp8_mods if m.w_fp8.is_cuda})
     for m in fp8_mods:
         m.begin_calibration()
     try:
-        with torch.no_grad():
+        with deterministic_calibration_rng(cuda_devs):
             run_fn()
     finally:
         for m in fp8_mods:
@@ -177,41 +202,147 @@ class _SlowCalibrationCapture:
         self.hidden = hidden.detach()
 
 
+def _make_structured_calibration_obs(
+    batch_size: int,
+    obs_shape: Tuple[int, ...],
+    device: torch.device,
+) -> torch.Tensor:
+    """Synthesizes deterministic multi-scale spatial scenes so ViT/SigLIP patch norms match real camera images."""
+    gen = torch.Generator(device="cpu").manual_seed(0)
+    if len(obs_shape) >= 3 and obs_shape[-3] == 3 and obs_shape[-2] >= 8 and obs_shape[-1] >= 8:
+        H, W = int(obs_shape[-2]), int(obs_shape[-1])
+        lead = (batch_size, *obs_shape[:-3])
+        n_cams = int(obs_shape[0]) if len(obs_shape) == 4 else 1
+        n_imgs = math.prod(lead)
+        yy = torch.linspace(0.0, 1.0, H, dtype=torch.float32).view(1, H, 1)
+        xx = torch.linspace(0.0, 1.0, W, dtype=torch.float32).view(1, 1, W)
+        imgs = torch.empty((n_imgs, 3, H, W), dtype=torch.float32)
+        for i in range(n_imgs):
+            # Include an inactive zero-padded camera slot on multi-camera setups (common in LIBERO / ALOHA)
+            if n_cams >= 3 and (i % n_cams) == (n_cams - 1) and ((i // n_cams) % 2 == 0):
+                imgs[i].zero_()
+                continue
+            mode = (i // max(1, n_cams)) % 4
+            c1 = torch.rand((3, 1, 1), generator=gen)
+            c2 = torch.rand((3, 1, 1), generator=gen)
+            if mode == 0:
+                bg = 0.75 * yy + 0.20 * xx
+                mask = (((xx - 0.45) ** 2 + (yy - 0.55) ** 2) < 0.04).float()
+                im = bg * c1 + mask * (c2 - bg * c1)
+            elif mode == 1:
+                bg = 0.15 + 0.30 * (1.0 - yy)
+                mask = ((xx > 0.25) & (xx < 0.75) & (yy > 0.30) & (yy < 0.80)).float()
+                im = bg * c1 + mask * (0.9 * c2)
+            elif mode == 2:
+                gh, gw = max(2, min(6, H // 4)), max(2, min(6, W // 4))
+                im = F.interpolate(
+                    torch.rand((1, 3, gh, gw), generator=gen),
+                    size=(H, W),
+                    mode="bilinear",
+                    align_corners=False,
+                )[0]
+            else:
+                gh, gw = max(2, min(12, H // 2)), max(2, min(12, W // 2))
+                coarse = F.interpolate(
+                    torch.rand((1, 3, max(2, gh // 2), max(2, gw // 2)), generator=gen),
+                    size=(H, W),
+                    mode="bilinear",
+                    align_corners=False,
+                )[0]
+                fine = F.interpolate(
+                    torch.rand((1, 3, gh, gw), generator=gen),
+                    size=(H, W),
+                    mode="bilinear",
+                    align_corners=False,
+                )[0]
+                im = 0.7 * coarse + 0.3 * fine
+            imgs[i] = (im + 0.02 * torch.randn((3, H, W), generator=gen)).clamp(0.0, 1.0)
+        return imgs.view(*lead, 3, H, W).to(device=device, dtype=torch.bfloat16).contiguous()
+    return (
+        torch.rand((batch_size, *obs_shape), generator=gen, dtype=torch.float32)
+        .to(device=device, dtype=torch.bfloat16)
+        .contiguous()
+    )
+
+
 @torch.no_grad()
 def capture_slow_calibration_sample(
     slow_stages: Sequence[nn.Module],
     channel: TemporalChannel,
     obs_shape: Tuple[int, ...],
-    batch_size: int = 2,
+    batch_size: int = 4,
+    *,
+    calibration_obs: Optional[torch.Tensor] = None,
 ) -> Tuple[Optional[Tuple[torch.Tensor, torch.Tensor]], Optional[torch.Tensor]]:
-    """Runs one synthetic observation batch through Slow stages to capture realistic KV/Hidden magnitudes."""
+    """Runs real or structured synthetic observations through Slow stages to capture realistic KV/Hidden magnitudes."""
     first_t = next(itertools.chain(slow_stages[0].parameters(), slow_stages[0].buffers()))
-    x = torch.rand((batch_size, *obs_shape), dtype=torch.bfloat16, device=first_t.device).contiguous()
+    if calibration_obs is not None:
+        if calibration_obs.ndim != len(obs_shape) + 1 or calibration_obs.shape[1:] != tuple(obs_shape):
+            raise ValueError(
+                f"Expected calibration_obs with shape [B, *{tuple(obs_shape)}], got {tuple(calibration_obs.shape)}"
+            )
+        if calibration_obs.dtype == torch.uint8:
+            x = calibration_obs.to(device=first_t.device, dtype=torch.bfloat16).mul_(1.0 / 255.0).contiguous()
+        elif calibration_obs.is_floating_point():
+            x = calibration_obs.to(device=first_t.device, dtype=torch.bfloat16).contiguous()
+        else:
+            raise TypeError(f"calibration_obs must be uint8 or floating-point tensor, got {calibration_obs.dtype}")
+        batch_size = int(x.size(0))
+        if batch_size < 1:
+            raise ValueError("calibration_obs batch dimension must be >= 1")
+    else:
+        x = _make_structured_calibration_obs(batch_size, obs_shape, first_t.device)
+
     s0 = slow_stages[0]
     if hasattr(s0, "get_stream_prompt_meta"):
         cal_seq_len, active_row = s0.get_stream_prompt_meta(0)  # type: ignore[operator]
     else:
         cal_seq_len, active_row = channel.max_seq_len, 0
-    cap = _SlowCalibrationCapture(channel.layers)
-    cap.prompt_slot_ids = torch.full((batch_size,), int(active_row), dtype=torch.int64, device=first_t.device)
-    cap.seq_lens = torch.full((batch_size,), int(cal_seq_len), dtype=torch.int32, device=first_t.device)
-    for stg in slow_stages:
-        stg_t = next(itertools.chain(stg.parameters(), stg.buffers()))
-        if cap.prompt_slot_ids is not None and cap.prompt_slot_ids.device != stg_t.device:
-            cap.prompt_slot_ids = cap.prompt_slot_ids.to(device=stg_t.device)
-        if cap.seq_lens is not None and cap.seq_lens.device != stg_t.device:
-            cap.seq_lens = cap.seq_lens.to(device=stg_t.device)
-        with (torch.cuda.device(stg_t.device) if stg_t.is_cuda else nullcontext()):
-            x = stg(x.to(device=stg_t.device, dtype=torch.bfloat16), cap)
-    if channel.mode == "kv":
-        if any(t is None for t in cap.k_layers) or any(t is None for t in cap.v_layers):
-            return None, None
-        k_all = torch.stack([t.cpu() for t in cap.k_layers if t is not None], dim=0)
-        v_all = torch.stack([t.cpu() for t in cap.v_layers if t is not None], dim=0)
-        return (k_all, v_all), None
-    if cap.hidden is not None:
-        return None, cap.hidden.cpu()
-    return None, None
+
+    saved_lang_row: Optional[torch.Tensor] = None
+    lang_buf = getattr(s0, "lang_embeds", None)
+    emb_cpu = getattr(s0, "_embed_weight_cpu", None)
+    if (
+        isinstance(lang_buf, torch.Tensor)
+        and lang_buf.ndim == 3
+        and 0 <= int(active_row) < lang_buf.size(0)
+        and isinstance(emb_cpu, torch.Tensor)
+        and emb_cpu.ndim == 2
+        and emb_cpu.size(0) > 1
+        and emb_cpu.size(1) == lang_buf.size(2)
+        and bool((lang_buf[int(active_row)].abs().amax() == 0).item())
+    ):
+        saved_lang_row = lang_buf[int(active_row)].clone()
+        n_fill = min(int(lang_buf.size(1)), 24)
+        tok_idx = (torch.arange(n_fill, dtype=torch.long) % (emb_cpu.size(0) - 1)) + 1
+        lang_buf[int(active_row), :n_fill].copy_(
+            emb_cpu.index_select(0, tok_idx).to(device=lang_buf.device, dtype=lang_buf.dtype)
+        )
+
+    try:
+        cap = _SlowCalibrationCapture(channel.layers)
+        cap.prompt_slot_ids = torch.full((batch_size,), int(active_row), dtype=torch.int64, device=first_t.device)
+        cap.seq_lens = torch.full((batch_size,), int(cal_seq_len), dtype=torch.int32, device=first_t.device)
+        for stg in slow_stages:
+            stg_t = next(itertools.chain(stg.parameters(), stg.buffers()))
+            if cap.prompt_slot_ids is not None and cap.prompt_slot_ids.device != stg_t.device:
+                cap.prompt_slot_ids = cap.prompt_slot_ids.to(device=stg_t.device)
+            if cap.seq_lens is not None and cap.seq_lens.device != stg_t.device:
+                cap.seq_lens = cap.seq_lens.to(device=stg_t.device)
+            with (torch.cuda.device(stg_t.device) if stg_t.is_cuda else nullcontext()):
+                x = stg(x.to(device=stg_t.device, dtype=torch.bfloat16), cap)
+        if channel.mode == "kv":
+            if any(t is None for t in cap.k_layers) or any(t is None for t in cap.v_layers):
+                return None, None
+            k_all = torch.stack([t.cpu() for t in cap.k_layers if t is not None], dim=0)
+            v_all = torch.stack([t.cpu() for t in cap.v_layers if t is not None], dim=0)
+            return (k_all, v_all), None
+        if cap.hidden is not None:
+            return None, cap.hidden.cpu()
+        return None, None
+    finally:
+        if saved_lang_row is not None and isinstance(lang_buf, torch.Tensor):
+            lang_buf[int(active_row)].copy_(saved_lang_row)
 
 
 class RMSNorm(nn.Module):
@@ -858,29 +989,37 @@ class DirectActionHead(FastHead):
             device.index or 0,
         )
         num_p = math.ceil(channel.max_seq_len / channel.page_size)
-        pt_rows = []
-        for b in range(B):
-            if kv_mode:
-                k = (
-                    torch.randn(
-                        (channel.layers, 1, channel.max_seq_len, channel.num_kv_heads, channel.head_dim),
-                        dtype=torch.bfloat16,
-                        device=device,
+        def _cal_pass() -> None:
+            for b in range(B):
+                if kv_mode:
+                    k = (
+                        torch.randn(
+                            (channel.layers, 1, channel.max_seq_len, channel.num_kv_heads, channel.head_dim),
+                            dtype=torch.bfloat16,
+                            device=device,
+                        )
+                        * 0.5
                     )
-                    * 0.5
-                )
-                tsc.write_single_stream_kv(b, k, torch.randn_like(k), 100_000_000, False)
-            else:
-                hid = (
-                    torch.randn(
-                        (1, channel.max_seq_len, channel.feature_dim),
-                        dtype=torch.bfloat16,
-                        device=device,
+                    tsc.write_single_stream_kv(b, k, torch.randn_like(k), 100_000_000, False)
+                else:
+                    hid = (
+                        torch.randn(
+                            (1, channel.max_seq_len, channel.feature_dim),
+                            dtype=torch.bfloat16,
+                            device=device,
+                        )
+                        * 0.5
                     )
-                    * 0.5
-                )
-                tsc.write_single_stream_hidden(b, hid, 100_000_000)
-            pt_rows.append(list(range(b * num_p, (b + 1) * num_p)))
+                    tsc.write_single_stream_hidden(b, hid, 100_000_000)
+            dummy_obs = torch.randn((B, self.obs_shape[0]), dtype=torch.bfloat16, device=device) * 0.2
+            empty_pref = torch.zeros((B, 0, self.action_dim), dtype=torch.bfloat16, device=device)
+            p_len = min(8, max(0, self.chunk_size - 1))
+            rtc_pref = torch.randn((B, p_len, self.action_dim), dtype=torch.bfloat16, device=device) * 0.3
+            self.forward(dummy_obs, view, empty_pref)
+            if p_len > 0:
+                self.forward(dummy_obs, view, rtc_pref)
+
+        pt_rows = [list(range(b * num_p, (b + 1) * num_p)) for b in range(B)]
         view = SemanticStateView(
             k_pool=tsc.k_pool if kv_mode else None,
             v_pool=tsc.v_pool,
@@ -894,11 +1033,7 @@ class DirectActionHead(FastHead):
             max_seq_len=channel.max_seq_len,
             mode=channel.mode,
         )
-        dummy_obs = torch.randn((B, self.obs_shape[0]), dtype=torch.bfloat16, device=device) * 0.2
-        dummy_pref = torch.zeros(
-            (B, min(8, self.chunk_size - 1), self.action_dim), dtype=torch.bfloat16, device=device
-        )
-        calibrate_fp8_submodules(self, lambda: self.forward(dummy_obs, view, dummy_pref))
+        calibrate_fp8_submodules(self, _cal_pass)
 
     def forward(
         self,

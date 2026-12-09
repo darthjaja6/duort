@@ -5,18 +5,22 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from safetensors import safe_open
 import torch
 import torch.nn.functional as F
 
+from ..nvtx import nvtx_range
 from .base import PolicyProcessor, ProcessedObservation
 
 
-def _to_uint8_cpu_tensor(raw: Any) -> torch.Tensor:
+def _to_uint8_image_tensor(raw: Any, device: Optional[torch.device] = None) -> torch.Tensor:
     if isinstance(raw, torch.Tensor):
-        t = raw.detach().cpu()
+        t = raw.detach()
+        dst = device if device is not None else t.device
+        if t.device != dst:
+            t = t.to(device=dst, non_blocking=(dst.type == "cuda"))
         if t.is_floating_point():
             return t.mul(255.0).clamp(0.0, 255.0).to(torch.uint8).contiguous()
         return t.to(torch.uint8).contiguous()
@@ -27,7 +31,10 @@ def _to_uint8_cpu_tensor(raw: Any) -> torch.Tensor:
         arr = np.clip(arr * 255.0, 0.0, 255.0).astype(np.uint8)
     elif arr.dtype != np.uint8:
         arr = arr.astype(np.uint8)
-    return torch.from_numpy(arr.copy())
+    cpu_t = torch.from_numpy(arr.copy())
+    if device is not None and device.type != "cpu":
+        return cpu_t.to(device=device, non_blocking=True)
+    return cpu_t
 
 
 def _to_float32_1d_tensor(raw: Any) -> torch.Tensor:
@@ -136,15 +143,19 @@ def extract_camera_tensor(
     video_modality_keys: Sequence[str] = (),
     camera_keys: Sequence[str] = (),
     expected_num_cameras: Optional[int] = None,
+    device: Optional[Union[str, torch.device]] = None,
 ) -> Optional[torch.Tensor]:
+    target_dev = torch.device(device) if device is not None else None
     raw_s = obs.get("slow_obs")
     if raw_s is not None:
         if isinstance(raw_s, torch.Tensor):
-            t_s = raw_s.detach().clone()
+            t_s = raw_s.detach().to(device=target_dev).clone() if target_dev is not None else raw_s.detach().clone()
         else:
             import numpy as np
 
             t_s = torch.from_numpy(np.asarray(raw_s).copy())
+            if target_dev is not None and target_dev.type != "cpu":
+                t_s = t_s.to(device=target_dev)
         if slow_obs_shape and tuple(t_s.shape) != tuple(slow_obs_shape):
             raise ValueError(f"Expected slow_obs of shape {tuple(slow_obs_shape)}, got {tuple(t_s.shape)}")
         return t_s
@@ -338,31 +349,49 @@ def extract_camera_tensor(
             f"(pass --num-cameras {len(raw_imgs)} if serving a {len(raw_imgs)}-camera setup)"
         )
 
-    cam_tensors: List[torch.Tensor] = []
-    for raw in raw_imgs:
-        t = _to_uint8_cpu_tensor(raw)
-        if t.ndim != 3:
-            raise ValueError(f"Expected 3D camera image, got shape {tuple(t.shape)}")
-        if t.shape[-1] == 3 and t.shape[0] != 3:
-            t = t.permute(2, 0, 1).contiguous()
-        if letter_box and t.shape[1] != t.shape[2]:
-            h_in, w_in = int(t.shape[1]), int(t.shape[2])
-            max_dim = max(h_in, w_in)
-            pad_top = (max_dim - h_in) // 2
-            pad_bottom = max_dim - h_in - pad_top
-            pad_left = (max_dim - w_in) // 2
-            pad_right = max_dim - w_in - pad_left
-            t = F.pad(t, (pad_left, pad_right, pad_top, pad_bottom), value=0)
-        if crop_fraction is not None and 0.0 < crop_fraction < 1.0:
-            ch = max(1, int(t.shape[1] * crop_fraction))
-            cw = max(1, int(t.shape[2] * crop_fraction))
-            y0 = (t.shape[1] - ch) // 2
-            x0 = (t.shape[2] - cw) // 2
-            t = t[:, y0 : y0 + ch, x0 : x0 + cw]
-        if t.shape[1] != target_h or t.shape[2] != target_w:
-            t = (
+    with nvtx_range("duort.preprocess.extract_camera_tensor"):
+        eff_dev = target_dev
+        if eff_dev is None:
+            for raw in raw_imgs:
+                if isinstance(raw, torch.Tensor) and raw.is_cuda:
+                    eff_dev = raw.device
+                    break
+        if eff_dev is None:
+            eff_dev = torch.device("cpu")
+
+        staged: List[Optional[torch.Tensor]] = [None] * num_cams
+        resize_groups: Dict[Tuple[int, int], List[Tuple[int, torch.Tensor]]] = {}
+        for idx, raw in enumerate(raw_imgs):
+            t = _to_uint8_image_tensor(raw, device=eff_dev)
+            if t.ndim != 3:
+                raise ValueError(f"Expected 3D camera image, got shape {tuple(t.shape)}")
+            if t.shape[-1] == 3 and t.shape[0] != 3:
+                t = t.permute(2, 0, 1).contiguous()
+            if letter_box and t.shape[1] != t.shape[2]:
+                h_in, w_in = int(t.shape[1]), int(t.shape[2])
+                max_dim = max(h_in, w_in)
+                pad_top = (max_dim - h_in) // 2
+                pad_bottom = max_dim - h_in - pad_top
+                pad_left = (max_dim - w_in) // 2
+                pad_right = max_dim - w_in - pad_left
+                t = F.pad(t, (pad_left, pad_right, pad_top, pad_bottom), value=0)
+            if crop_fraction is not None and 0.0 < crop_fraction < 1.0:
+                ch = max(1, int(t.shape[1] * crop_fraction))
+                cw = max(1, int(t.shape[2] * crop_fraction))
+                y0 = (t.shape[1] - ch) // 2
+                x0 = (t.shape[2] - cw) // 2
+                t = t[:, y0 : y0 + ch, x0 : x0 + cw]
+            h_cur, w_cur = int(t.shape[1]), int(t.shape[2])
+            if h_cur != target_h or w_cur != target_w:
+                resize_groups.setdefault((h_cur, w_cur), []).append((idx, t))
+            else:
+                staged[idx] = t
+
+        for group in resize_groups.values():
+            batch_in = torch.stack([item[1] for item in group], dim=0).float()
+            resized = (
                 F.interpolate(
-                    t.unsqueeze(0).float(),
+                    batch_in,
                     size=(target_h, target_w),
                     mode="bilinear",
                     align_corners=False,
@@ -371,11 +400,11 @@ def extract_camera_tensor(
                 .round()
                 .clamp(0.0, 255.0)
                 .to(torch.uint8)
-                .squeeze(0)
             )
-        cam_tensors.append(t)
+            for g_i, (cam_idx, _) in enumerate(group):
+                staged[cam_idx] = resized[g_i]
 
-    return torch.stack(cam_tensors, dim=0)
+        return torch.stack([t for t in staged if t is not None], dim=0)
 
 
 class IdentityPolicyProcessor(PolicyProcessor):
@@ -768,26 +797,27 @@ class LeRobotPolicyProcessor(PolicyProcessor):
         fast_obs_shape: Tuple[int, ...] = (),
         fast_obs_is_noise: bool = True,
     ) -> ProcessedObservation:
-        slow_obs = extract_camera_tensor(
-            obs,
-            slow_obs_shape,
-            camera_keys=self.camera_keys,
-            expected_num_cameras=self.expected_num_cameras,
-        )
-        raw_state = obs.get("observation/state", obs.get("state"))
-        norm_state = self.normalize_state(_to_float32_1d_tensor(raw_state)) if raw_state is not None else None
-        fast_obs = _extract_direct_fast_obs(obs, fast_obs_shape)
-        if fast_obs is None and not fast_obs_is_noise:
-            if norm_state is None:
-                raise ValueError("Model requires state / fast_obs in request dictionary")
-            fast_obs = pad_or_truncate_fast_obs(norm_state, fast_obs_shape)
-        prompt = unwrap_prompt_str(obs.get("prompt", obs.get("task", obs.get("language"))))
-        return ProcessedObservation(
-            slow_obs=slow_obs,
-            norm_state=norm_state,
-            fast_obs=fast_obs,
-            prompt=prompt,
-        )
+        with nvtx_range("duort.preprocess.observation"):
+            slow_obs = extract_camera_tensor(
+                obs,
+                slow_obs_shape,
+                camera_keys=self.camera_keys,
+                expected_num_cameras=self.expected_num_cameras,
+            )
+            raw_state = obs.get("observation/state", obs.get("state"))
+            norm_state = self.normalize_state(_to_float32_1d_tensor(raw_state)) if raw_state is not None else None
+            fast_obs = _extract_direct_fast_obs(obs, fast_obs_shape)
+            if fast_obs is None and not fast_obs_is_noise:
+                if norm_state is None:
+                    raise ValueError("Model requires state / fast_obs in request dictionary")
+                fast_obs = pad_or_truncate_fast_obs(norm_state, fast_obs_shape)
+            prompt = unwrap_prompt_str(obs.get("prompt", obs.get("task", obs.get("language"))))
+            return ProcessedObservation(
+                slow_obs=slow_obs,
+                norm_state=norm_state,
+                fast_obs=fast_obs,
+                prompt=prompt,
+            )
 
     def postprocess_actions(
         self,
@@ -796,13 +826,14 @@ class LeRobotPolicyProcessor(PolicyProcessor):
         horizon: Optional[int] = None,
         context: Optional[Dict[str, Any]] = None,
     ) -> torch.Tensor:
-        out = super().postprocess_actions(chunk, horizon=horizon, context=context)
-        if self.action_mode == "quantiles" and self._ac_a is not None and self._ac_b is not None:
-            d = min(out.size(-1), self._ac_a.numel())
-            out = out.clone()
-            out[:, :d] = (out[:, :d] + 1.0) * 0.5 * (self._ac_b[:d] - self._ac_a[:d] + 1e-6) + self._ac_a[:d]
-        elif self.action_mode == "mean_std" and self._ac_a is not None and self._ac_b is not None:
-            d = min(out.size(-1), self._ac_a.numel())
-            out = out.clone()
-            out[:, :d] = out[:, :d] * (self._ac_b[:d] + 1e-8) + self._ac_a[:d]
-        return out
+        with nvtx_range("duort.postprocess.actions"):
+            out = super().postprocess_actions(chunk, horizon=horizon, context=context)
+            if self.action_mode == "quantiles" and self._ac_a is not None and self._ac_b is not None:
+                d = min(out.size(-1), self._ac_a.numel())
+                out = out.clone()
+                out[:, :d] = (out[:, :d] + 1.0) * 0.5 * (self._ac_b[:d] - self._ac_a[:d] + 1e-6) + self._ac_a[:d]
+            elif self.action_mode == "mean_std" and self._ac_a is not None and self._ac_b is not None:
+                d = min(out.size(-1), self._ac_a.numel())
+                out = out.clone()
+                out[:, :d] = out[:, :d] * (self._ac_b[:d] + 1e-8) + self._ac_a[:d]
+            return out

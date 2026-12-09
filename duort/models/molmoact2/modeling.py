@@ -1325,18 +1325,27 @@ class MolmoAct2FastHead(FlowFastHead):
         if self.cfg.fast_precision != "fp8":
             return
         b = 2
-        dummy_noise = torch.randn((b, self.chunk_size, self.max_action_dim), dtype=torch.bfloat16, device=device)
-        if sample_hidden is not None:
-            reps = (b + sample_hidden.size(0) - 1) // sample_hidden.size(0)
-            dummy_ch = sample_hidden.repeat(reps, 1, 1)[:b].to(device=device, dtype=torch.bfloat16).contiguous()
-        else:
-            dummy_ch = torch.randn((b, channel.max_seq_len, channel.feature_dim), dtype=torch.bfloat16, device=device) * 0.5
-            dummy_ch[:, :, -4:] = 0.0
-            dummy_ch[:, : min(64, channel.max_seq_len), -4] = 1.0
-        calibrate_fp8_submodules(
-            self,
-            lambda: self.integrate_flow(self.prepare_flow_velocity_from_channel(dummy_ch), dummy_noise),
-        )
+        p_len = min(4, max(0, self.chunk_size - 1)) if self.rtc_conditioning_supported else 0
+
+        def _cal_pass() -> None:
+            dummy_noise = torch.randn((b, self.chunk_size, self.max_action_dim), dtype=torch.bfloat16, device=device)
+            if sample_hidden is not None:
+                reps = (b + sample_hidden.size(0) - 1) // sample_hidden.size(0)
+                dummy_ch = sample_hidden.repeat(reps, 1, 1)[:b].to(device=device, dtype=torch.bfloat16).contiguous()
+            else:
+                dummy_ch = (
+                    torch.randn((b, channel.max_seq_len, channel.feature_dim), dtype=torch.bfloat16, device=device)
+                    * 0.5
+                )
+                dummy_ch[:, :, -4:] = 0.0
+                dummy_ch[:, : min(64, channel.max_seq_len), -4] = 1.0
+            step_fn = self.prepare_flow_velocity_from_channel(dummy_ch)
+            self.integrate_flow(step_fn, dummy_noise)
+            if p_len > 0:
+                rtc_pref = torch.randn((b, p_len, self.action_dim), dtype=torch.bfloat16, device=device) * 0.3
+                self.integrate_flow(step_fn, dummy_noise, frozen_prefix=rtc_pref)
+
+        calibrate_fp8_submodules(self, _cal_pass)
 
     def _apply_depth_gate(
         self,
@@ -1470,6 +1479,7 @@ def build_molmoact2(
     fast_devices: Sequence[int],
     fast_precision: str = "bf16",
     prompt: Optional[Union[str, Sequence[int], torch.Tensor]] = None,
+    calibration_obs: Optional[torch.Tensor] = None,
     weights: Optional[Mapping[str, torch.Tensor]] = None,
     strict_weights: bool = True,
     **model_kwargs: Any,
@@ -1538,6 +1548,7 @@ def build_molmoact2(
         fast_devices=fast_devices,
         fast_precision=fast_precision,
         prompt=prompt,
+        calibration_obs=calibration_obs,
         model_name="MolmoAct2",
         ignore_weight_keys=ign_keys,
     )

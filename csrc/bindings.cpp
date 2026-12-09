@@ -519,6 +519,38 @@ PYBIND11_MODULE(_duort_C, m) {
       .def("submit_fast_obs_batch", &TimeAwareScheduler::submit_fast_obs_batch, py::call_guard<py::gil_scoped_release>())
       .def("submit_remote_hidden", &TimeAwareScheduler::submit_remote_hidden, py::call_guard<py::gil_scoped_release>())
       .def(
+           "execute_slow_batch_sync",
+           &TimeAwareScheduler::execute_slow_batch_sync,
+           py::arg("replica_idx"),
+           py::arg("stream_ids"),
+           py::arg("t_obs_ns"),
+           py::arg("obs_batch"),
+           py::arg("seq_lens"),
+           py::arg("prompt_rows"),
+           py::call_guard<py::gil_scoped_release>())
+      .def(
+           "execute_fast_batch_sync",
+           &TimeAwareScheduler::execute_fast_batch_sync,
+           py::arg("shard_idx"),
+           py::arg("stream_ids"),
+           py::arg("t_obs_ns"),
+           py::arg("fast_obs_batch"),
+           py::call_guard<py::gil_scoped_release>())
+      .def(
+           "wait_slow_settled",
+           &TimeAwareScheduler::wait_slow_settled,
+           py::arg("stream_ids"),
+           py::arg("min_t_obs_ns"),
+           py::arg("timeout_s"),
+           py::call_guard<py::gil_scoped_release>())
+      .def(
+           "wait_fast_committed",
+           &TimeAwareScheduler::wait_fast_committed,
+           py::arg("stream_ids"),
+           py::arg("min_t_obs_ns"),
+           py::arg("timeout_s"),
+           py::call_guard<py::gil_scoped_release>())
+      .def(
            "sample_actions_at",
            &TimeAwareScheduler::sample_actions_at,
            py::arg("t_query_ns"),
@@ -527,12 +559,8 @@ PYBIND11_MODULE(_duort_C, m) {
       .def("rtc_stats", &TimeAwareScheduler::rtc_stats)
       .def("telemetry", &TimeAwareScheduler::telemetry)
       .def("note_expected_slow_obs", &TimeAwareScheduler::note_expected_slow_obs)
-      .def("all_streams_slow_settled", &TimeAwareScheduler::all_streams_slow_settled)
-      .def("all_streams_fast_committed_since", &TimeAwareScheduler::all_streams_fast_committed_since)
       .def("stream_has_slow", &TimeAwareScheduler::stream_has_slow)
       .def("stream_slow_due", &TimeAwareScheduler::stream_slow_due)
-      .def("stream_slow_settled_since", &TimeAwareScheduler::stream_slow_settled_since)
-      .def("stream_fast_committed_since", &TimeAwareScheduler::stream_fast_committed_since)
       .def(
            "read_stream_chunk",
            &TimeAwareScheduler::read_stream_chunk,

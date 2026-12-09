@@ -131,6 +131,23 @@ class TimeAwareScheduler {
       const std::vector<int32_t>& stream_ids, int64_t t_obs_ns, const torch::Tensor& fast_obs_batch);
   bool submit_remote_hidden(int32_t stream_id, int64_t t_obs_ns, const torch::Tensor& hidden);
 
+  void execute_slow_batch_sync(
+      int32_t replica_idx,
+      const std::vector<int32_t>& stream_ids,
+      int64_t t_obs_ns,
+      const torch::Tensor& obs_batch,
+      const std::vector<int32_t>& seq_lens,
+      const std::vector<int32_t>& prompt_rows);
+  void execute_fast_batch_sync(
+      int32_t shard_idx,
+      const std::vector<int32_t>& stream_ids,
+      int64_t t_obs_ns,
+      const torch::Tensor& fast_obs_batch);
+  bool wait_slow_settled(
+      const std::vector<int32_t>& stream_ids, int64_t min_t_obs_ns, double timeout_s) const;
+  bool wait_fast_committed(
+      const std::vector<int32_t>& stream_ids, int64_t min_t_obs_ns, double timeout_s) const;
+
   std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, int64_t> sample_actions_at(
       int64_t t_query_ns, bool return_cpu = false);
   RTCStats rtc_stats() const;
@@ -152,29 +169,6 @@ class TimeAwareScheduler {
         std::max(ingress_[stream_id]->expected_slow_t_obs_ns, t_obs_ns);
   }
 
-  bool all_streams_slow_settled() const {
-    for (int32_t s = 0; s < num_streams_; ++s) {
-      std::lock_guard<std::mutex> lk(ingress_[s]->mu);
-      if (!ingress_[s]->has_published_slow || ingress_[s]->slow_pending || ingress_[s]->slow_inflight ||
-          ingress_[s]->last_pub_slow_t_obs_ns < ingress_[s]->expected_slow_t_obs_ns) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  bool all_streams_fast_committed_since(int64_t min_t_obs_ns) const {
-    for (int32_t s = 0; s < num_streams_; ++s) {
-      std::lock_guard<std::mutex> lk(ingress_[s]->mu);
-      const auto& ing = *ingress_[s];
-      if (!ing.has_committed_fast || ing.fast_pending || ing.fast_inflight ||
-          ing.last_committed_fast_t_obs_ns < min_t_obs_ns) {
-        return false;
-      }
-    }
-    return true;
-  }
-
   bool stream_has_slow(int32_t stream_id) const {
     if (stream_id < 0 || stream_id >= num_streams_) {
       throw std::out_of_range("stream_id out of range");
@@ -193,26 +187,6 @@ class TimeAwareScheduler {
     if (!ing.has_published_slow) return true;
     const int64_t ref_ns = std::max(ing.last_pub_slow_t_obs_ns, ing.slow_t_obs_ns);
     return (now_ns - ref_ns) >= period_ns;
-  }
-
-  bool stream_slow_settled_since(int32_t stream_id, int64_t min_t_obs_ns) const {
-    if (stream_id < 0 || stream_id >= num_streams_) {
-      throw std::out_of_range("stream_id out of range");
-    }
-    std::lock_guard<std::mutex> lk(ingress_[stream_id]->mu);
-    const auto& ing = *ingress_[stream_id];
-    return ing.has_published_slow && !ing.slow_pending && !ing.slow_inflight &&
-           ing.last_pub_slow_t_obs_ns >= min_t_obs_ns;
-  }
-
-  bool stream_fast_committed_since(int32_t stream_id, int64_t min_t_obs_ns) const {
-    if (stream_id < 0 || stream_id >= num_streams_) {
-      throw std::out_of_range("stream_id out of range");
-    }
-    std::lock_guard<std::mutex> lk(ingress_[stream_id]->mu);
-    const auto& ing = *ingress_[stream_id];
-    return ing.has_committed_fast && !ing.fast_pending && !ing.fast_inflight &&
-           ing.last_committed_fast_t_obs_ns >= min_t_obs_ns;
   }
 
   torch::Tensor read_stream_chunk(int32_t stream_id, bool return_cpu = true) {
@@ -270,6 +244,12 @@ class TimeAwareScheduler {
     c10::cuda::CUDAStream exec_stream;
     c10::cuda::CUDAStream ingest_stream;
     c10::cuda::CUDAStream remote_write_stream;
+    std::mutex exec_mu;
+    std::condition_variable idle_cv;
+    bool bg_slow_batch_active{false};
+    bool bg_slow_slice_inflight{false};
+    std::atomic<int32_t> slow_sync_waiters{0};
+    std::atomic<int32_t> fast_sync_waiters{0};
     std::mutex remote_write_mu;
     at::cuda::MempoolId_t fast_mempool;
     std::unique_ptr<at::cuda::CUDAGraph> capturing_graph;
@@ -383,6 +363,7 @@ class TimeAwareScheduler {
     int32_t* h_slow_stream_ids{nullptr};
     int32_t* h_slow_seqlens{nullptr};
     cudaEvent_t tobs_h2d_done_event{nullptr};
+    cudaEvent_t sync_caller_event{nullptr};
     cudaEvent_t slice_start_event{nullptr};
     cudaEvent_t slice_done_event{nullptr};
     cudaEvent_t act_out_copied_event{nullptr};
@@ -453,7 +434,8 @@ class TimeAwareScheduler {
       int32_t take_fast_count,
       int32_t chosen_bucket,
       int64_t now_ns,
-      bool count_preemption);
+      bool count_preemption,
+      bool sync_wait = false);
 
   void colocated_shard_loop(int32_t shard_idx);
   void fast_disagg_shard_loop(int32_t shard_idx);
@@ -484,6 +466,25 @@ class TimeAwareScheduler {
 
   void wait_if_clock_paused();
   void wait_until_logical_ns(int64_t target_ns);
+  bool stream_slow_settled_since(int32_t stream_id, int64_t min_t_obs_ns) const {
+    std::lock_guard<std::mutex> lk(ingress_[stream_id]->mu);
+    const auto& ing = *ingress_[stream_id];
+    const int64_t req_ns = std::max(min_t_obs_ns, ing.expected_slow_t_obs_ns);
+    return ing.has_published_slow && !ing.slow_pending && !ing.slow_inflight &&
+           ing.last_pub_slow_t_obs_ns >= req_ns;
+  }
+  bool stream_fast_committed_since(int32_t stream_id, int64_t min_t_obs_ns) const {
+    std::lock_guard<std::mutex> lk(ingress_[stream_id]->mu);
+    const auto& ing = *ingress_[stream_id];
+    return ing.has_committed_fast && !ing.fast_pending && !ing.fast_inflight &&
+           ing.last_committed_fast_t_obs_ns >= min_t_obs_ns;
+  }
+  void notify_settled() const {
+    {
+      std::lock_guard<std::mutex> lk(settled_mu_);
+    }
+    settled_cv_.notify_all();
+  }
 
   int32_t num_streams_;
   int32_t num_slow_stages_;
@@ -515,6 +516,8 @@ class TimeAwareScheduler {
   int64_t clock_paused_accum_ns_{0};
   mutable std::mutex telem_mu_;
   SchedulerTelemetry telem_;
+  mutable std::mutex settled_mu_;
+  mutable std::condition_variable settled_cv_;
 };
 
 }  // namespace duort

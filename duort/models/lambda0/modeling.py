@@ -987,34 +987,37 @@ class Lambda0FastHead(FlowFastHead):
         if self.fast_precision != "fp8":
             return
         bsz = 2
-        dummy_obs = torch.randn((bsz, self.fast_obs_dim), dtype=torch.bfloat16, device=device) * 0.2
-        if sample_hidden is not None:
-            reps = (bsz + sample_hidden.size(0) - 1) // sample_hidden.size(0)
-            dummy_hid = sample_hidden.repeat(reps, 1, 1)[:bsz].to(device=device, dtype=torch.bfloat16).contiguous()
-        else:
-            dummy_hid = (
-                torch.randn((bsz, channel.max_seq_len, channel.feature_dim), dtype=torch.bfloat16, device=device) * 0.5
-            )
-            dummy_hid[:, -1, :] = 1.0
         dummy_noise = self.base_noise.expand(bsz, -1, -1)
+        p_len = min(8, max(0, self.chunk_size - 1)) if self.rtc_conditioning_supported else 0
 
-        def _cal_pass() -> torch.Tensor:
+        def _cal_pass() -> None:
+            dummy_obs = torch.randn((bsz, self.fast_obs_dim), dtype=torch.bfloat16, device=device) * 0.2
+            if sample_hidden is not None:
+                reps = (bsz + sample_hidden.size(0) - 1) // sample_hidden.size(0)
+                dummy_hid = sample_hidden.repeat(reps, 1, 1)[:bsz].to(device=device, dtype=torch.bfloat16).contiguous()
+            else:
+                dummy_hid = (
+                    torch.randn((bsz, channel.max_seq_len, channel.feature_dim), dtype=torch.bfloat16, device=device)
+                    * 0.5
+                )
+                dummy_hid[:, -1, :] = 1.0
             prop_vec, prop_mask_vec, init_prompt, action_bias, prefix_kvs, allowed_suf = self._prepare_expert_context(
                 dummy_obs, dummy_hid
             )
-            return self.integrate_flow(
-                lambda x_t, step: self._step_velocity(
-                    x_t,
-                    step,
-                    prop_vec,
-                    prop_mask_vec,
-                    init_prompt,
-                    action_bias,
-                    prefix_kvs,
-                    allowed_suf,
-                ),
-                dummy_noise,
+            step_fn = lambda x_t, step: self._step_velocity(
+                x_t,
+                step,
+                prop_vec,
+                prop_mask_vec,
+                init_prompt,
+                action_bias,
+                prefix_kvs,
+                allowed_suf,
             )
+            self.integrate_flow(step_fn, dummy_noise)
+            if p_len > 0:
+                rtc_pref = torch.randn((bsz, p_len, self.action_dim), dtype=torch.bfloat16, device=device) * 0.3
+                self.integrate_flow(step_fn, dummy_noise, frozen_prefix=rtc_pref)
 
         calibrate_fp8_submodules(self, _cal_pass)
 
@@ -1027,6 +1030,7 @@ def build_lambda0(
     fast_devices: Sequence[int] = (0,),
     fast_precision: str = "bf16",
     prompt: Optional[Union[str, Sequence[int], torch.Tensor]] = None,
+    calibration_obs: Optional[torch.Tensor] = None,
     weights: Optional[Mapping[str, torch.Tensor]] = None,
     strict_weights: bool = True,
     embodiment_tag: Optional[str] = None,
@@ -1112,5 +1116,6 @@ def build_lambda0(
         fast_devices=fast_devices,
         fast_precision=fast_precision,
         prompt=prompt,
+        calibration_obs=calibration_obs,
         model_name="lambda0",
     )
